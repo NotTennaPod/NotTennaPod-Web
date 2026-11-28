@@ -1,8 +1,8 @@
 // The browser's player (PROTOCOL §12, §8; Android's
 // Media3PlaybackService). An intentional play starts a session; saves every
 // 5 s and at start, resume, pause, stop and end are journaled before they
-// count; checkpoints are exported at most once a minute while playing and at
-// pause, stop, switch and before cuts. One tab per profile plays, by a fenced
+// count; checkpoints are exported every 15 s while playing and at pause, stop,
+// switch, when the page is hidden and before cuts. One tab per profile plays, by a fenced
 // lease in IndexedDB; listening is never refused because of the lease. A page
 // load exports what an earlier one left and restores the current episode
 // paused, without a fact.
@@ -10,6 +10,7 @@ import type { EpisodeRow, Head, PodcastRow, Summary } from "../api/views.ts";
 import { provenance, type Place, type Placement } from "../app/actions.ts";
 import { addToQueue } from "../app/queueOps.ts";
 import { acceptedLineage, lineages, uuid } from "../journal/journal.ts";
+import { leavingPushIn } from "../journal/pusher.ts";
 import { compareKeys, parseKey } from "../queue/keys.ts";
 import { almostEnded, exportIntervalMs, fastForwardMs, rewindAfterPause, rewindMs, saveIntervalMs } from "./accounting.ts";
 import {
@@ -36,6 +37,7 @@ import {
   type Observed,
   type SessionRow,
 } from "./store.ts";
+import { episodeKey } from "./media.ts";
 
 /** Media is the audio element, as the engine needs it (positions in ms). */
 export interface Media {
@@ -99,13 +101,13 @@ export interface PlayerDeps {
   timers?: boolean; // false in tests, which call tick() and leaseTick()
   handoffMs?: number;
   appended?: (n: number) => void; // facts were journaled: push them
+  /** prepared is the push a page going away sends, built in the transaction that journaled a save's checkpoint (Sync.leaving). */
+  prepared?: (body: Record<string, unknown> | null) => void;
   notify?: (text: string) => void;
   needsRelay?: string; // the wording for media the browser cannot play directly
   unreachable?: string;
   lastInQueue?: string;
   storageFailed?: string; // the wording when the journal cannot be written
-  /** relay: the server chooses every episode's source (PROTOCOL §13); without it, only HTTPS enclosures play. */
-  relay?: boolean;
   /** tabInUse tells whether another live document already uses this tab ID (a duplicated tab). */
   tabInUse?: (tab: string) => Promise<boolean>;
   newTab?: () => string;
@@ -159,7 +161,7 @@ export interface PlayerState {
 interface Current {
   info: EpisodeInfo;
   view: EpisodeView | null;
-  url: string | null; // null: needs the relay
+  url: string | null; // null: the episode has no media
   loaded: boolean;
   position: number;
   duration: number;
@@ -229,17 +231,6 @@ interface Transition {
 export const leaseRenewMs = 2_000;
 export const leaseLapseMs = 10_000;
 
-/** mediaURL is the episode's enclosure if the browser may play it directly (PROTOCOL §12). */
-export function mediaURL(v: EpisodeView): string | null {
-  const meta = v.episode.metadata as { media?: { url?: unknown } } | undefined;
-  const occurrence = v.episode.records.identity?.value.occurrence as { enclosure_url?: unknown } | undefined;
-  const url = typeof meta?.media?.url === "string" ? meta.media.url : typeof occurrence?.enclosure_url === "string" ? occurrence.enclosure_url : null;
-  const credentials = v.podcast.credentials;
-  const priv = credentials === true || (typeof credentials === "object" && credentials !== null && credentials.set);
-  if (!url || priv || !/^https:\/\//i.test(url)) return null;
-  return url;
-}
-
 function infoOf(v: EpisodeView): EpisodeInfo {
   const e = v.episode;
   const meta = e.metadata as { description?: string | null; chapter_url?: unknown } | undefined;
@@ -301,7 +292,7 @@ interface Own {
 }
 
 export class Player {
-  readonly #d: Required<Omit<PlayerDeps, "appended" | "notify" | "needsRelay" | "unreachable" | "lastInQueue" | "storageFailed" | "tabInUse" | "newTab" | "relay">> &
+  readonly #d: Required<Omit<PlayerDeps, "appended" | "prepared" | "notify" | "needsRelay" | "unreachable" | "lastInQueue" | "storageFailed" | "tabInUse" | "newTab">> &
     PlayerDeps;
   #listeners = new Set<() => void>();
   #state: PlayerState = { mode: "none", episode: null, playing: false, position: 0, duration: 0, rate: 1, error: null, busy: false };
@@ -603,7 +594,7 @@ export class Player {
   }
 
   async #load(cur: Current): Promise<void> {
-    if (!cur.url) throw new Error("needs relay");
+    if (!cur.url) throw new Error("no media");
     await this.#d.media.load(cur.url, cur.position);
     cur.loaded = true;
     if (this.#d.media.duration > 0) cur.duration = this.#d.media.duration;
@@ -612,7 +603,7 @@ export class Player {
 
   // ---- adoption (PROTOCOL §8: applying remote position)
 
-  /** #ours tells whether a position claim is one of this profile's own for the episode. */
+  /** #inPast tells whether a fact is in a head's past: retired (a view shown held it), or receipted in its lineage at or before it. */
   async #inPast(opId: string, head: Head): Promise<boolean> {
     const e = await entryOf(this.#d.db, this.#d.account, opId);
     if (!e) return true; // retired: a shown view held it
@@ -965,7 +956,7 @@ export class Player {
     this.tick();
   }
 
-  /** tick saves every 5 s while playing, exporting at most once a minute. */
+  /** tick saves every 5 s while playing, exporting a checkpoint every 15 s (every third save). */
   tick(): void {
     const live = this.#live;
     const cur = this.#current;
@@ -1008,7 +999,7 @@ export class Player {
 
   /**
    * #save journals a save of the live session; an interval save exports when
-   * a minute has passed since the last export, a pause or stop always does.
+   * 15 s have passed since the last export, a pause or stop always does.
    */
   async #save(position: number, why: "interval" | "pause" | "flush" | "hidden"): Promise<void> {
     const live = this.#live;
@@ -1038,13 +1029,18 @@ export class Player {
         lease.current = this.#currentRow(r.last.position, cur);
         await putLeaseIn(t, lease);
       }
-      return { r, entry };
+      // The departure's push with the checkpoint, read in the transaction that journals it: a page that goes away
+      // once the commit is seen here sends it. A failure that leaves the transaction able to commit keeps the save and
+      // leaves the push to Sync.prepare; an IndexedDB request error still aborts the transaction, save included.
+      const departure = entry ? await leavingPushIn(t, this.#d.account).catch(() => undefined) : undefined;
+      return { r, entry, departure };
     });
     this.#lastSaveAt = now;
     if (!out) return;
     if (this.#live?.session_id === live.session_id) this.#live = out.r;
     cur.lastPlayed = now;
-    // A save on hiding is journaled for the page's departure, not pushed now (Sync.prepare).
+    if (out.entry && out.departure !== undefined) this.#d.prepared?.(out.departure);
+    // A save on hiding is journaled for the page's departure, not pushed now.
     if (out.entry && why !== "hidden") this.#appended(1);
   }
 
@@ -1074,10 +1070,9 @@ export class Player {
     this.#fail();
   }
 
-  /** #urlOf is the episode's source for the element: the server's choice with the relay, else its HTTPS enclosure. */
+  /** #urlOf is the episode's source for the element, which the server chooses (PROTOCOL §13); null for an episode without media. */
   #urlOf(v: EpisodeView): string | null {
-    if (!this.#d.relay) return mediaURL(v);
-    return v.episode.has_media ? `episode:${v.episode.episode_id}` : null;
+    return v.episode.has_media ? episodeKey(v.episode.episode_id) : null;
   }
 
   #fail(text = this.#d.media.lastError || this.#d.needsRelay || "needs relay"): void {
@@ -1372,7 +1367,7 @@ export class Player {
    * hidden journals a checkpoint of the playing position when the page is
    * hidden, while it can still write: a page then closed has it ready for
    * its departure's push (Sync.leaving). Playback, and its exports every
-   * minute, go on in the background.
+   * 15 s, go on in the background.
    */
   hidden(): Promise<void> {
     return this.#run(async () => {
@@ -1846,7 +1841,7 @@ export class Player {
     // The queue add's reads (an unqueued episode's) run while the media prepares; READY waits for them.
     const queue = known ? settle(this.#queueRead(known)) : undefined;
     try {
-      // After an ending, the next episode is current even when it needs the relay, as on Android.
+      // After an ending, the next episode is current even when it cannot play, as on Android.
       await this.#load(cur);
     } catch {
       this.#fail();

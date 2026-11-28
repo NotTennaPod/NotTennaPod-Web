@@ -8,8 +8,8 @@ export const thresholdMs = 30_000;
 export const rewindMs = 10_000;
 export const fastForwardMs = 30_000;
 export const saveIntervalMs = 5_000;
-/** Checkpoint facts while playing: at most one a minute (PROTOCOL §8). */
-export const exportIntervalMs = 60_000;
+/** Checkpoint facts while playing: one every 15 s of wall-clock time, the most PROTOCOL §8.2 allows. */
+export const exportIntervalMs = 15_000;
 
 /** Baseline is where the accounting restarts: the player loaded the episode. */
 export interface Baseline {

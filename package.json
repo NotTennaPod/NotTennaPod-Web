@@ -13,13 +13,14 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json",
     "test": "node --test --experimental-strip-types \"test/**/*.test.ts\"",
-    "e2e": "playwright test",
     "install-into-server": "node scripts/install-into-server.mjs",
     "check": "npm run typecheck && npm test && npm run build",
     "journeys": "playwright test -c playwright.journeys.config.ts",
     "layout": "playwright test -c playwright.layout.config.ts",
     "player": "playwright test -c playwright.player.config.ts",
     "acceptance": "playwright test -c playwright.acceptance.config.ts",
+    "short": "node scripts/strings.mjs --check && npm run check && npm run layout && playwright test -c playwright.journeys.config.ts e2e/journeys.spec.ts && playwright test -c playwright.player.config.ts e2e/player-close.spec.ts e2e/player-close-visible.spec.ts",
+    "full": "export NTP_FULL=1 && node scripts/strings.mjs --check && npm run check && npm run journeys && npm run player && npm run layout && playwright test && npm run acceptance",
     "actor": "node e2e/acceptance/actor.ts"
   },
   "dependencies": {

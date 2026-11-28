@@ -10,16 +10,14 @@ import type { Counters, Head } from "../api/views.ts";
 import type { EntryRow, Receipt } from "../journal/db.ts";
 import { append, appendAll, entries, installation, lineages, outcomeShown, retire, retireLineage, staleLineage, updateInstallation, type FactBody, type Lineages } from "../journal/journal.ts";
 import { decodeCursor, defaultBounds, leavingPush, pushAll, type Bounds, type PushResponse } from "../journal/pusher.ts";
-import { utf8 } from "../journal/jcs.ts";
+import { jsonBytes } from "../journal/jcs.ts";
+import { nextBackoff } from "../util/backoff.ts";
 import { planSuccessor, retainedEntries, SuccessorBusy, takeSuccessor } from "../journal/successor.ts";
 import { recover, type RecoveryState, type RecoveryTransport } from "../journal/recovery.ts";
 import { appVersion, browserName, capabilities, type Session } from "./boot.ts";
 import { reads } from "../api/views.ts";
 import { sameLineage, type HeadLike } from "./heads.ts";
-
 import { Value } from "../util/value.ts";
-
-export { Value };
 
 export type Connection = "online" | "unreachable";
 
@@ -51,8 +49,11 @@ async function registeredAlready(e: unknown, installId: string): Promise<void> {
  */
 export const pushDeadline = (bytes: number) => 60_000 + bytes / 16;
 
-/** PushTimeout is a push its deadline cancelled. */
-class PushTimeout extends Error {}
+/**
+ * SendSmaller is a push to send again at once with fewer facts: one its
+ * deadline cancelled, or one of several the server refused as too large (413).
+ */
+class SendSmaller extends Error {}
 
 export class Sync {
   readonly session: Session;
@@ -96,14 +97,17 @@ export class Sync {
   #pushDeadline: (bytes: number) => number;
   /**
    * #batch is the most facts a push carries: halved after a push its deadline
-   * cancelled, down to one fact (or part), so whole facts move however slow
-   * the upload; doubled back after each push answered. The facts keep their
+   * cancelled or the server refused as too large, down to one fact (or part),
+   * so whole facts move however slow the upload or small the server's (or a
+   * proxy's) bound; doubled back after each push answered. The facts keep their
    * slots and order: a push always sends the front of what is unsent.
    */
   #batch = defaultBounds.max_operations;
   #bounds: Bounds;
   /** #prepared is the push a page going away sends (leavingPush), built while the page can read the journal. */
   #prepared: Record<string, unknown> | null = null;
+  /** #taken counts the departure pushes built inside a journaling transaction (take): an older read never replaces one. */
+  #taken = 0;
   #preparing: Promise<void> | null = null;
   #prepareAgain = false;
 
@@ -431,6 +435,8 @@ export class Sync {
       }
       this.pending.set(out.remaining);
       this.waiting.set(out.waiting);
+      // A change no request to this server can carry stays journaled and counted; it is sent
+      // again only when something else asks for a push (a change made, a reconnect, a reload).
       this.unsendable.set(out.stopped === "too_large");
       if (out.stopped === "paused" || out.stopped === "lineage_unknown") {
         this.paused.set(out.stopped);
@@ -443,11 +449,11 @@ export class Sync {
       if (e instanceof Unreachable) {
         this.connection.set("unreachable");
         this.#retryLater();
-      } else if (e instanceof PushTimeout) {
-        this.schedule(0); // at once, smaller: the time is in the deadline already
+      } else if (e instanceof SendSmaller) {
+        this.schedule(0); // at once, smaller: a deadline's time is spent already
       } else if (e instanceof ApiError && (e.code === "server_busy" || e.code === "rate_limited")) {
         this.schedule((e.retryAfter ?? 5) * 1000);
-      } else if (e instanceof ApiError && (e.status === 400 || e.status === 413)) {
+      } else if (e instanceof ApiError && e.status === 400) {
         // A refusal that will not pass by itself: say so, keep the changes, and try again later.
         this.connection.set("online");
         this.refused.set(e.message);
@@ -465,19 +471,24 @@ export class Sync {
     }
   }
 
-  /** #send sends one push; one unanswered by its deadline is cancelled (PushTimeout, which the push loop retries smaller), so it never holds the loop. */
+  /**
+   * #send sends one push; one unanswered by its deadline is cancelled, so it
+   * never holds the loop, and the loop sends it again smaller (SendSmaller), as
+   * it does one of several facts the server refuses as too large.
+   */
   async #send(body: Record<string, unknown>): Promise<PushResponse> {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), this.#pushDeadline(utf8(JSON.stringify(body)).length));
+    const timer = setTimeout(() => ac.abort(), this.#pushDeadline(jsonBytes(body)));
     const sent = (body.operations as unknown[]).length;
     try {
       const r = await request<PushResponse>("POST", "/v1/push", body, ac.signal);
       this.#batch = Math.min(defaultBounds.max_operations, this.#batch * 2);
       return this.#received(r);
     } catch (e) {
-      if (!ac.signal.aborted) throw e;
+      const tooLarge = e instanceof ApiError && e.status === 413 && sent > 1;
+      if (!ac.signal.aborted && !tooLarge) throw e;
       this.#batch = Math.max(1, Math.floor(sent / 2));
-      throw new PushTimeout("push: no answer in time");
+      throw new SendSmaller(tooLarge ? "push: too large for the server" : "push: no answer in time");
     } finally {
       clearTimeout(timer);
     }
@@ -498,13 +509,27 @@ export class Sync {
       do {
         this.#prepareAgain = false;
         try {
-          this.#prepared = await leavingPush(this.session.db, this.account);
+          const taken = this.#taken;
+          const body = await leavingPush(this.session.db, this.account);
+          // A push built in a journaling transaction since this read began is newer: this read is done again.
+          if (this.#taken === taken) this.#prepared = body;
+          else this.#prepareAgain = true;
         } catch (e) {
           console.error("sync: prepare", e);
         }
       } while (this.#prepareAgain);
     })().finally(() => (this.#preparing = null));
     return this.#preparing;
+  }
+
+  /**
+   * take is the departure's push built in the transaction that journaled a
+   * checkpoint (Player's `prepared`), handed over when its commit is seen: a
+   * page that goes away from then on sends it.
+   */
+  take(body: Record<string, unknown> | null): void {
+    this.#taken++;
+    this.#prepared = body;
   }
 
   /**
@@ -537,7 +562,7 @@ export class Sync {
   }
 
   #retryLater(): void {
-    this.#backoff = Math.min(60_000, this.#backoff ? this.#backoff * 2 : 2_000);
+    this.#backoff = nextBackoff(this.#backoff);
     this.schedule(this.#backoff);
   }
 

@@ -21,11 +21,10 @@ interface Held {
 
 type Override = (path: string, init: RequestInit, effect: () => Response) => Response | Promise<Response | undefined> | undefined;
 
-/** FakeServer answers the import routes as PROTOCOL §11.5 does (legacy: as 9ee1e1d, without progress and cancel). */
+/** FakeServer answers the import routes as PROTOCOL §11.5 does. */
 class FakeServer {
   imports: Held[] = [];
   log: string[] = [];
-  legacy = false;
   overrides: Override[] = [];
   private next = 1;
 
@@ -87,8 +86,7 @@ class FakeServer {
     }
     const m = /^\/v1\/import\/([^/]+)(?:\/(progress|cancel|finish|chunks\/(\d+)))?$/.exec(path);
     const h = m && this.imports.find((x) => x.row.import_id === m[1]);
-    if (!m || (this.legacy && (m[2] === "progress" || m[2] === "cancel"))) return this.error(404, "not_found");
-    if (!h) return this.error(404, "not_found");
+    if (!m || !h) return this.error(404, "not_found");
     const what = m[2] ?? "";
     if (what === "" && method === "GET") {
       this.poll(h);
@@ -295,20 +293,6 @@ test("an answer arriving after another sign-in is dropped: the job stops, nothin
   assert.equal(s.count("PUT "), 0);
   assert.equal(s.count("GET /v1/import/i1"), 0);
   useAccount(undefined);
-});
-
-test("an old server (no progress route, no cancel): every chunk is sent again, and processing is followed on the import", async () => {
-  const s = fresh();
-  s.legacy = true;
-  const { data, file } = fileOf(7 * MiB);
-  s.hold(data, "AntennaPodBackup.db", [[0, 0, 3 * MiB]]);
-  job.attach();
-  const st = await until("interrupted", (x) => x.k === "interrupted" && x.legacy);
-  assert.equal(st.k, "interrupted");
-  job.choose(file, "android_db");
-  await until("published", published);
-  assert.deepEqual(s.log.filter((l) => l.startsWith("PUT ")), ["PUT /v1/import/i1/chunks/0", "PUT /v1/import/i1/chunks/1", "PUT /v1/import/i1/chunks/2"]);
-  assert.ok(s.count("GET /v1/import/i1") >= 3, s.log.join());
 });
 
 test("an upload begun with other chunks is not continued; Start again cancels it and uploads the file as a new import", async () => {

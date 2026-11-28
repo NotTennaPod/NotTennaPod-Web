@@ -10,9 +10,11 @@ import { openDB, type Fact } from "../src/journal/db.ts";
 import { acknowledge, append, entries, installation, lineages, newAuthor, retire, retireLineage, updateInstallation } from "../src/journal/journal.ts";
 import { between, keyString, uuidValue, type QueueKey } from "../src/queue/keys.ts";
 import { Player, type Channel, type EpisodeView, type Media, type MediaListener, type Message, type PlayerDeps } from "../src/player/engine.ts";
+import { episodeKey } from "../src/player/media.ts";
 import { exportPending, getLease, inPlayer, listeningFrontier, sessionsOf, sessionsOfEpisode, updateLease } from "../src/player/store.ts";
 import { addToQueue, loadedHere } from "../src/app/queueOps.ts";
 import { retainedEntries, takeSuccessor } from "../src/journal/successor.ts";
+import { cursor as cursorAt } from "./profile.ts";
 
 const gen = "g1:" + "a".repeat(64);
 const podcast = "p1:" + "b".repeat(64);
@@ -106,6 +108,10 @@ class FakeChannel implements Channel {
 
 let dbn = 0;
 
+/** episodeId is episode n's ID; source(n) is the source the player gives the media for it (the server chooses what plays). */
+const episodeId = (n: number) => `e1:${String(n).padStart(64, "0")}`;
+const source = (n: number) => episodeKey(episodeId(n));
+
 /** World is one browser profile and the server's views. */
 class World {
   clock = 1_800_000_000_000;
@@ -128,15 +134,16 @@ class World {
     return this;
   }
 
-  episode(n: number, o: { duration?: number; queued?: boolean; url?: string; position?: number; claim?: string } = {}): EpisodeRow {
-    const id = `e1:${String(n).padStart(64, "0")}`;
-    const url = o.url ?? `https://media.test/${n}.wav`;
+  /** episode makes episode n; media: false is an episode without a media file. */
+  episode(n: number, o: { duration?: number; queued?: boolean; media?: boolean; position?: number; claim?: string } = {}): EpisodeRow {
+    const id = episodeId(n);
+    const url = `https://media.test/${n}.wav`;
     const records: EpisodeRow["records"] = {
       identity: { value: { podcast_id: podcast, occurrence: { k: "rss-guid", v: `g${n}`, guid: `g${n}`, enclosure_url: url } }, provenance: [] },
     };
     if (o.claim) records.position = { value: { generation_id: gen, position: o.position ?? 0, claim_id: o.claim }, provenance: [o.claim] };
     const row: EpisodeRow = {
-      episode_id: id, podcast_id: podcast, title: `Episode ${n}`, pub_date: n * 1000, link: null, image_url: "", has_media: true,
+      episode_id: id, podcast_id: podcast, title: `Episode ${n}`, pub_date: n * 1000, link: null, image_url: "", has_media: o.media ?? true,
       duration_ms: o.duration ?? 10 * minute, size: 0, play_state: "unplayed", position: o.position ?? 0, favorite: false,
       in_queue: false, history: null, last_played: 0, placeholder: false,
       podcast: { title: "Show", display_title: "Show", image_url: "", state: "subscribed", generation_id: gen },
@@ -301,7 +308,7 @@ function wellFormed(facts: Fact[]) {
   }
 }
 
-test("play, pause and resume are one session; Android's contribution; a checkpoint a minute and at pause", async () => {
+test("play, pause and resume are one session; Android's contribution; a checkpoint every 15 seconds and at pause", async () => {
   const w = await new World().init();
   const e = w.episode(1, { queued: true });
   const a = await w.page();
@@ -316,23 +323,29 @@ test("play, pause and resume are one session; Android's contribution; a checkpoi
   assert.equal(start.duration, 10 * minute);
   assert.equal(start.queue_bundle, undefined, "a queued episode needs no queue add");
   assert.match(start.baseline, /^[0-9a-f-]{36}$/);
-  await w.listen(a, 59_000);
-  assert.equal(of(await w.facts(), "session.checkpoint").length, 0, "no export within the first minute");
-  await w.listen(a, 6_000);
+  await w.listen(a, 14_000);
+  assert.equal(of(await w.facts(), "session.checkpoint").length, 0, "no export within the first 15 seconds");
+  await w.listen(a, 1_000);
   facts = await w.facts();
-  const cps = of(facts, "session.checkpoint");
+  let cps = of(facts, "session.checkpoint");
   assert.equal(cps.length, 1);
   assert.equal(p(cps[0]!).ordinal, 1);
   assert.equal(p(cps[0]!).activity, true);
-  assert.ok(Math.abs(p(cps[0]!).contribution - 60_000) <= 1000, `contribution ${p(cps[0]!).contribution}`);
+  assert.ok(Math.abs(p(cps[0]!).contribution - 15_000) <= 1000, `contribution ${p(cps[0]!).contribution}`);
   assert.equal(p(cps[0]!).save.passive, false);
   assert.ok(p(cps[0]!).save.first, "the first export covers the save at start");
-  assert.equal(cps[0]!.client_time, t0 + 60_000, "a checkpoint carries its save's time");
-  await w.listen(a, 10_000);
+  assert.equal(cps[0]!.client_time, t0 + 15_000, "a checkpoint carries its save's time");
+  // Every third five-second save is exported, none between them.
+  await w.listen(a, 14_000);
+  assert.equal(of(await w.facts(), "session.checkpoint").length, 1, "none between two checkpoints");
+  await w.listen(a, 46_000);
+  cps = of(await w.facts(), "session.checkpoint");
+  assert.deepEqual(cps.map((f) => p(f).position), [15_000, 30_000, 45_000, 60_000, 75_000], "a checkpoint every 15 seconds of playing");
+  assert.deepEqual(cps.map((f) => f.client_time - t0), [15_000, 30_000, 45_000, 60_000, 75_000]);
   await a.player.pause();
   facts = await w.facts();
   const pause = of(facts, "session.checkpoint").at(-1)!;
-  assert.equal(p(pause).ordinal, 2);
+  assert.equal(p(pause).ordinal, 6, "the pause exports at once");
   assert.equal(p(pause).position, 75_000);
   assert.equal(p(pause).contribution, 75_000);
   w.clock += 30_000;
@@ -376,7 +389,7 @@ test("natural end completes, and continuous playback starts the next queue item"
   const e1 = w.episode(1, { queued: true, duration: 2 * minute });
   w.episode(2, { queued: true });
   const a = await w.page();
-  a.media.durations.set("https://media.test/1.wav", 2 * minute);
+  a.media.durations.set(source(1), 2 * minute);
   await a.player.play(e1);
   await a.player.seek(110_000);
   await w.listen(a, 12_000);
@@ -487,9 +500,9 @@ test("after current follows this tab's loaded episode only: a tab showing anothe
   b.player.dispose();
 });
 
-test("an episode the browser cannot play directly says so and writes nothing", async () => {
+test("an episode without media says so and writes nothing", async () => {
   const w = await new World().init();
-  const e = w.episode(1, { queued: true, url: "http://insecure.test/1.mp3" });
+  const e = w.episode(1, { queued: true, media: false });
   const a = await w.page();
   await a.player.play(e);
   assert.equal((await w.facts()).length, 0);
@@ -548,7 +561,7 @@ test("a reload restores the episode paused without a fact, exports what was left
   const tab = crypto.randomUUID();
   const a = await w.page(tab);
   await a.player.play(e);
-  await w.listen(a, 30_000); // saves at 5 s steps, no export yet
+  await w.listen(a, 25_000); // saves at 5 s steps, the 15 s one exported, the 20 s and 25 s ones not yet
   a.player.dispose(); // the page is reloaded mid-playback
   w.clock += 4_000;
   const before = (await w.facts()).length;
@@ -558,11 +571,11 @@ test("a reload restores the episode paused without a fact, exports what was left
   const restart = facts.at(-1)!;
   assert.equal(restart.type, "session.checkpoint");
   assert.equal(p(restart).save.passive, true);
-  assert.equal(p(restart).position, 30_000);
+  assert.equal(p(restart).position, 25_000);
   assert.equal(restart.author_id, a.author, "exported under the session's author");
   assert.equal(b.player.state.mode, "here");
   assert.equal(b.player.state.playing, false);
-  assert.equal(b.player.state.position, 30_000);
+  assert.equal(b.player.state.position, 25_000);
   await b.player.play();
   await w.listen(b, 70_000);
   await b.player.pause();
@@ -642,16 +655,15 @@ test("a handoff to a dead owner waits, then exports its saves and takes over", a
   const a = await w.page();
   const b = await w.page();
   await a.player.play(e);
-  await w.listen(a, 22_000);
+  await w.listen(a, 22_000); // the 15 s save exported, the 20 s one not
   a.channel.connected = false; // frozen: it never answers
   a.player.dispose();
   const t0 = Date.now();
   await b.player.moveHere();
   assert.ok(Date.now() - t0 >= 250, "waited for the owner");
   const facts = await w.facts();
-  const passive = of(facts, "session.checkpoint").find((f) => f.author_id === a.author)!;
-  assert.equal(p(passive).save.passive, true);
-  assert.equal(p(passive).position, 20_000);
+  const passive = of(facts, "session.checkpoint").find((f) => f.author_id === a.author && p(f).save.passive)!;
+  assert.equal(p(passive).position, 20_000, "the dead owner's unexported save, passively");
   assert.equal(b.player.state.playing, true);
   wellFormed(facts);
 });
@@ -814,7 +826,7 @@ test("a page that goes for good lets go of its media after its last save has the
   await w.listen(kept, 7_000);
   kept.player.pageHidden(true);
   await kept.player.idle();
-  assert.equal(kept.media.url, "https://media.test/1.wav", "a page kept to come back to keeps its media");
+  assert.equal(kept.media.url, source(1), "a page kept to come back to keeps its media");
   await kept.player.pause();
   kept.player.dispose();
   const a = await w.page();
@@ -861,7 +873,7 @@ test("a background tab closed while its push is unanswered sends its newest chec
   (globalThis as Record<string, unknown>).BroadcastChannel = saved;
   const realFetch = globalThis.fetch;
   // The server: the tab's ordinary pushes are never answered (a stalled connection); its keepalive pushes are kept.
-  const cursor = Buffer.from(JSON.stringify({ digest: "0".repeat(64), epoch: 1, log_id: "6a1f0e2c-1111-4222-8333-944455556666", seq: 1 })).toString("base64url");
+  const cursor = cursorAt();
   const held: (() => void)[] = [];
   let answering = false; // after the test: the server answers, so the tab's push loop finishes
   const keepalive: { fact: Fact }[][] = [];
@@ -903,10 +915,10 @@ test("a background tab closed while its push is unanswered sends its newest chec
     // Hidden at 20 s: the position is journaled and the departure's push prepared (instance.ts).
     await a.player.hidden();
     await sync.prepare();
-    // It plays on in the background to 80 s; its minute checkpoint is journaled and its push hangs.
+    // It plays on in the background to 80 s; its checkpoints every 15 s are journaled and their pushes hang.
     await w.listen(a, 60_000);
     const checkpoints = (facts: Fact[]) => of(facts, "session.checkpoint").map((f) => p(f).position);
-    assert.deepEqual(checkpoints(await w.facts()), [20_000, 80_000], "both checkpoints are journaled");
+    assert.deepEqual(checkpoints(await w.facts()), [15_000, 20_000, 35_000, 50_000, 65_000, 80_000], "every checkpoint is journaled");
     assert.ok(held.length > 0, "the ordinary push is under way, unanswered");
     // The tab is closed: its keepalive push has the 80 s checkpoint.
     let sent: number[] = [];
@@ -915,7 +927,7 @@ test("a background tab closed while its push is unanswered sends its newest chec
       sent = checkpoints((keepalive.at(-1) ?? []).map((o) => o.fact));
       await new Promise((r) => setImmediate(r));
     }
-    assert.deepEqual(sent, [20_000, 80_000], "the departure sends the newest checkpoint journaled");
+    assert.deepEqual(sent, [15_000, 20_000, 35_000, 50_000, 65_000, 80_000], "the departure sends every unanswered checkpoint, the newest too");
     await a.player.pause();
   } finally {
     answering = true;
@@ -926,12 +938,181 @@ test("a background tab closed while its push is unanswered sends its newest chec
   }
 });
 
-test("continuous playback into an episode the browser cannot play shows that episode with the relay message", async () => {
+/**
+ * stalledTab is one tab's sync (sync.ts) with the real engine, wired as instance.ts wires them, against a server
+ * that never answers the tab's ordinary pushes (a stalled connection) and keeps the keepalive pushes a page going away
+ * sends. `leave` is the page going away (Sync.leaving), the positions of the checkpoints its push carried.
+ */
+async function stalledTab(body: (t: { w: World; a: Awaited<ReturnType<World["page"]>>; leave: () => number[] | null; held: () => number }) => Promise<void>, onAppended?: (leave: () => number[] | null) => void) {
+  const saved = (globalThis as Record<string, unknown>).BroadcastChannel;
+  (globalThis as Record<string, unknown>).BroadcastChannel = undefined;
+  const { Sync } = await import("../src/app/sync.ts");
+  (globalThis as Record<string, unknown>).BroadcastChannel = saved;
+  const realFetch = globalThis.fetch;
+  const cursor = cursorAt();
+  const held: (() => void)[] = [];
+  let answering = false;
+  const keepalive: { fact: Fact }[][] = [];
+  globalThis.fetch = (async (_path: string, init: { body: string; keepalive?: boolean }) => {
+    const sent = JSON.parse(init.body) as { operations: { install_seq: number; fact: Fact }[] };
+    const answer = () =>
+      new Response(
+        JSON.stringify({
+          head: cursor,
+          install_watermark: Math.max(0, ...sent.operations.map((o) => o.install_seq)),
+          results: sent.operations.map((o) => ({
+            install_seq: o.install_seq,
+            status: "accepted",
+            receipt: { op_id: o.fact.op_id, content_hash: "h", outcome: "applied", normalized_time: 0, epoch: 1, seq: 2, index: 0, key_id: "k", mac: "m" },
+          })),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    if (init.keepalive) {
+      keepalive.push(sent.operations);
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (answering) return answer();
+    return new Promise<Response>((resolve) => held.push(() => resolve(answer())));
+  }) as unknown as typeof fetch;
+  const w = await new World().init();
+  try {
+    await updateInstallation(w.db, w.account, (r) => (r.cursor = cursor));
+    const author = await newAuthor(w.db, w.account);
+    const session = { db: w.db, account: { account_id: w.account, namespace: "n", username: "u", is_admin: false }, author, installation: await installation(w.db, w.account) };
+    (globalThis as Record<string, unknown>).BroadcastChannel = undefined;
+    const sync = new Sync(session as never, { pushDeadline: () => 3_600_000 });
+    (globalThis as Record<string, unknown>).BroadcastChannel = saved;
+    const leave = () => {
+      const before = keepalive.length;
+      sync.leaving();
+      if (keepalive.length === before) return null;
+      return of(keepalive.at(-1)!.map((o) => o.fact), "session.checkpoint").map((f) => p(f).position);
+    };
+    const deps = {
+      appended: (n: number) => {
+        sync.journaled(n);
+        onAppended?.(leave);
+      },
+      prepared: (b: Record<string, unknown> | null) => (sync as unknown as { take: (b: unknown) => void }).take?.(b),
+    } as Partial<PlayerDeps>;
+    const a = await w.page(undefined, undefined, deps);
+    await body({ w, a, leave, held: () => held.length });
+    await a.player.pause();
+  } finally {
+    answering = true;
+    for (const r of held.splice(0)) r();
+    for (let i = 0; i < 2000 && (await entries(w.db, w.account)).some((x) => !x.receipt); i++) await new Promise((r) => setTimeout(r, 1));
+    globalThis.fetch = realFetch;
+  }
+}
+
+test("a tab closed the moment a checkpoint is journaled sends it, while its ordinary push is unanswered", async () => {
+  // The page goes away (pagehide) as soon as the checkpoint's commit is seen in the page: before anything else runs.
+  let closeAt = 0;
+  let sent: number[] | null | undefined;
+  await stalledTab(
+    async ({ w, a, held }) => {
+      await a.player.play(w.episode(1, { queued: true }));
+      await w.listen(a, 14_000);
+      closeAt = 1; // the next journaled fact: the 15 s checkpoint
+      await w.listen(a, 1_000);
+      for (let i = 0; i < 2000 && held() === 0; i++) await new Promise((r) => setImmediate(r));
+      assert.ok(held() > 0, "the ordinary push is under way, unanswered");
+      assert.deepEqual(of(await w.facts(), "session.checkpoint").map((f) => p(f).position), [15_000]);
+    },
+    (leave) => {
+      if (closeAt && --closeAt === 0) sent = leave();
+    },
+  );
+  assert.deepEqual(sent, [15_000], "the closing push carries the checkpoint just journaled");
+});
+
+test("a 15 s save whose transaction fails leaves no checkpoint and no slot; the stop that follows exports into it", async () => {
+  const w = await new World().init();
+  const e = w.episode(1, { queued: true });
+  const a = await w.page();
+  await a.player.play(e);
+  await w.listen(a, 14_000);
+  const slot = (await installation(w.db, w.account)).next_install_seq;
+  assert.equal(of(await w.facts(), "session.checkpoint").length, 0);
+  // The 15 s save's lease write fails once: its transaction aborts with the checkpoint and the slot it allocated.
+  const store = (globalThis as unknown as { IDBObjectStore: { prototype: { put: (...a: unknown[]) => unknown } } }).IDBObjectStore.prototype;
+  const put = store.put;
+  let fail = true;
+  store.put = function (this: { name: string }, ...args: unknown[]) {
+    if (fail && this.name === "leases") {
+      fail = false;
+      throw new DOMException("the disk failed", "UnknownError");
+    }
+    return put.apply(this, args);
+  };
+  try {
+    await w.listen(a, 1_000);
+    await a.player.idle();
+  } finally {
+    store.put = put;
+  }
+  assert.equal(fail, false, "the failure was injected in the 15 s save");
+  assert.equal(a.player.state.error, "storage failed", "the person is told, and playback stops");
+  // The stop's own save exports once, in the slot the failed save left: nothing of the failed one remains.
+  const journal = await entries(w.db, w.account);
+  const cps = journal.filter((x) => x.fact.type === "session.checkpoint");
+  assert.equal(cps.length, 1);
+  assert.equal(cps[0]!.install_seq, slot, "no slot was used by the failed save");
+  assert.equal(p(cps[0]!.fact).ordinal, 1);
+  assert.equal(p(cps[0]!.fact).position, 15_000);
+  assert.equal((await installation(w.db, w.account)).next_install_seq, slot + 1);
+  wellFormed(await w.facts());
+});
+
+test("another tab's unrelated actions add no checkpoint; a cut it makes still exports the playing tab's save", async () => {
+  const w = await new World().init();
+  const e = w.episode(1, { queued: true });
+  const a = await w.page();
+  const b = await w.page();
+  await a.player.play(e);
+  const t0 = w.clock;
+  for (let i = 0; i < 9; i++) {
+    await w.listen(a, 5_000);
+    await append(b.db, w.account, b.author, { type: "favorite.set", targets: [], payload: { on: i % 2 === 0 } }); // an unrelated action
+  }
+  const cps = of(await w.facts(), "session.checkpoint");
+  assert.deepEqual(cps.map((f) => f.client_time - t0), [15_000, 30_000, 45_000], "the playing tab's checkpoints only, every 15 s");
+  assert.ok(cps.every((f) => f.author_id === a.author));
+  // A cut (history clear, statistics or position reset) in the other tab exports the playing tab's unexported save.
+  await w.listen(a, 3_000); // 48 s: the 45 s save is exported, none since
+  w.clock += 2_000;
+  a.media.advance(2_000);
+  a.player.tick(); // the 50 s save
+  await a.player.idle();
+  await b.player.beforeCut();
+  const after = of(await w.facts(), "session.checkpoint");
+  assert.equal(after.length, 4, "the cut's flush exports it");
+  assert.equal(p(after.at(-1)!).position, 50_000);
+  assert.equal(after.at(-1)!.author_id, a.author, "under the playing tab's author");
+  wellFormed(await w.facts());
+});
+
+test("checkpoints are 15 seconds of wall-clock time apart: at 1.75× each covers 26.25 s of the episode", async () => {
+  const w = await new World().init();
+  const e = w.episode(1, { queued: true });
+  const a = await w.page();
+  await a.player.play(e);
+  const t0 = w.clock;
+  a.player.setRate(1.75);
+  await w.listen(a, 45_000);
+  const cps = of(await w.facts(), "session.checkpoint");
+  assert.deepEqual(cps.map((f) => f.client_time - t0), [15_000, 30_000, 45_000]);
+  assert.deepEqual(cps.map((f) => p(f).position), [26_250, 52_500, 78_750]);
+});
+
+test("continuous playback into an episode without media shows that episode with the message that it cannot play", async () => {
   const w = await new World().init();
   const e1 = w.episode(1, { queued: true, duration: minute });
-  w.episode(2, { queued: true, url: "http://insecure.test/2.mp3" });
+  w.episode(2, { queued: true, media: false });
   const a = await w.page();
-  a.media.durations.set("https://media.test/1.wav", minute);
+  a.media.durations.set(source(1), minute);
   await a.player.play(e1);
   await a.player.seek(55_000);
   await w.listen(a, 6_000);
@@ -1082,7 +1263,7 @@ test("a cut names the listening just exported even if another tab retired it mea
   const e = w.episode(1, { queued: true });
   const a = await w.page();
   await a.player.play(e);
-  await w.listen(a, 15_000);
+  await w.listen(a, 20_000); // the 15 s save exported, the 20 s one not
   const made = await exportPending(w.db, w.account, "cut-page", w.clock);
   await w.acknowledgeAll();
   await retire(w.db, w.account, w.head);
@@ -1253,8 +1434,8 @@ test("an end that arrives behind a switch never ends the episode switched to", a
   const e1 = w.episode(1, { queued: true, duration: 2 * minute });
   const e2 = w.episode(2, { queued: true, duration: 3 * minute });
   const a = await w.page();
-  a.media.durations.set("https://media.test/1.wav", 2 * minute);
-  a.media.durations.set("https://media.test/2.wav", 3 * minute);
+  a.media.durations.set(source(1), 2 * minute);
+  a.media.durations.set(source(2), 3 * minute);
   await a.player.play(e1);
   await a.player.seek(2 * minute - 1_000);
   await w.listen(a, 0);
@@ -1319,7 +1500,7 @@ test("a queue read without the episode is the queue: after Clear queue nothing f
   const e1 = w.episode(1, { queued: true, duration: 2 * minute });
   w.episode(2, { queued: true });
   const a = await w.page();
-  a.media.durations.set("https://media.test/1.wav", 2 * minute);
+  a.media.durations.set(source(1), 2 * minute);
   await a.player.play(e1);
   await w.listen(a, 2_000); // the queue is read for continuous playback
   w.queue = []; // Clear queue, from this browser or another device
@@ -1333,7 +1514,7 @@ test("a queue read without the episode is the queue: after Clear queue nothing f
   const f1 = b.episode(1, { queued: true, duration: 2 * minute });
   b.episode(2, { queued: true });
   const pb = await b.page();
-  pb.media.durations.set("https://media.test/1.wav", 2 * minute);
+  pb.media.durations.set(source(1), 2 * minute);
   await pb.player.play(f1);
   await b.listen(pb, 2_000);
   b.queue = [];

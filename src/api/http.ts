@@ -50,12 +50,12 @@ export function currentGeneration(): number {
   return generation;
 }
 
-/** handlers sets what happens when the server says another account signed in, or the session ended. */
 /** refused reports a session the server refused outside a request (the event stream's `closed`): the same transition as a 401. */
 export function refused(): void {
   onSignedOut();
 }
 
+/** handlers sets what happens when the server says another account signed in, or the session ended. */
 export function handlers(h: { accountChanged?: () => void; signedOut?: () => void }): void {
   if (h.accountChanged) onAccountChanged = h.accountChanged;
   if (h.signedOut) onSignedOut = h.signedOut;

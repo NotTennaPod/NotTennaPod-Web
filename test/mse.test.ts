@@ -118,15 +118,27 @@ test("a full window stops the transfer; playback using it continues the conversi
   assert.deepEqual(sb().appended.slice(-1), [24], "three frames appended, the priming left out");
 });
 
-test("during a pause with the window full nothing is fetched, however long", async () => {
+test("during a pause with the window full nothing is fetched, however long", async (t) => {
+  // A test clock from the start, so the feed's naps and stall bound run on it.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // run lets ms pass, a millisecond at a time, with what each moment's timers and promises start.
+  const run = async (ms: number) => {
+    for (let at = 0; at <= ms; at++) {
+      if (at > 0) t.mock.timers.tick(1);
+      for (let k = 0; k < 4; k++) {
+        t.mock.timers.tick(0);
+        for (let j = 0; j < 3; j++) await new Promise((r) => setImmediate(r));
+      }
+    }
+  };
   undo = install();
   const { stream, f } = feed({ aheadS: 4 * frameS, stallMs: 100 });
-  await settled();
+  await run(0);
   for (let i = 0; i < 10; i++) stream.push(adts(1));
-  await settled(20);
+  await run(20);
   assert.equal(f.transfers, 1);
   assert.equal(stream.aborted, true);
-  await new Promise((r) => setTimeout(r, 1_500)); // past the feed's own waits, and its stall bound
+  await run(1_500); // past the feed's own waits (its one-second nap), and its stall bound
   assert.equal(f.transfers, 1, "no new request while paused");
   assert.deepEqual(FakeMediaSource.made.at(-1)!.ended, [], "waiting on the window is not a stall");
 });

@@ -53,7 +53,7 @@ function bitLength(x: bigint): number {
   return x === 0n ? 0 : x.toString(2).length;
 }
 
-/** uuidBytes is a position ID's 128 bits. */
+/** uuidValue is a position ID's 128 bits. */
 export function uuidValue(uuid: string): bigint {
   const hex = uuid.replace(/-/g, "");
   if (!/^[0-9a-f]{32}$/.test(hex)) throw new Error("queue: bad position ID");

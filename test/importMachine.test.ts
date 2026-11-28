@@ -1,8 +1,8 @@
 // The import's state machine (PROTOCOL §11.5): lost answers are adopted,
 // never failures; every 409 adopts the server's state; chunk layouts in both
-// directions; an old server (9ee1e1d: no progress route, no cancel); progress
-// not known against zero; backoff; terminal states release the rows and the
-// unload prompt; a wrong file leaves the reservation untouched.
+// directions; an import gone; progress not known against zero; backoff;
+// terminal states release the rows and the unload prompt; a wrong file leaves
+// the reservation untouched.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ApiError, Unreachable, Unreadable } from "../src/api/http.ts";
@@ -22,8 +22,8 @@ const lost: Outcome<never> = { ok: false, kind: "ambiguous" };
 const refused = (status: number, code: string, message = "refused"): Outcome<never> => ({ ok: false, kind: "refused", status, code, message });
 const progress = (status: ImportRow["status"], extra: Partial<Progress> = {}): Progress => ({ ...row(status), ...extra });
 const uploading = (missing: number[], extra: Partial<JobState & { k: "uploading" }> = {}): JobState =>
-  ({ k: "uploading", im: row("uploading"), sent: 0, missing, legacy: false, ...extra }) as JobState;
-const finishing: JobState = { k: "finishing", im: row("uploading"), legacy: false, repaired: false };
+  ({ k: "uploading", im: row("uploading"), sent: 0, missing, ...extra }) as JobState;
+const finishing: JobState = { k: "finishing", im: row("uploading"), repaired: false };
 
 test("a lost reservation is asked again (the same fingerprint returns the same import), then adopted in any state", () => {
   const s: JobState = { k: "reserving", file: { name: "a.db", size, kind: "android_db" }, fingerprint: "f".repeat(64) };
@@ -125,36 +125,21 @@ test("a finish that does not match: missing chunks are sent once; all there mean
   assert.deepEqual([again.state.k, (again.state as { why?: string }).why], ["mismatch", "damaged"]);
 });
 
-test("an old server (9ee1e1d): no progress route, so every chunk is sent, processing is polled on the import, and there is no cancel", () => {
-  const probe = advance(uploading([]), { c: "received" }, refused(404, "not_found"));
-  assert.deepEqual(probe.next, { c: "get", probe: true });
-  const all = advance(uploading([]), { c: "get", probe: true }, ok(row("uploading")));
-  assert.deepEqual(all.next, { c: "put", n: 0 });
-  assert.deepEqual((all.state as JobState & { k: "uploading" }).missing, [0, 1, 2]);
-  assert.equal((all.state as JobState & { k: "uploading" }).legacy, true);
-  // A legacy finish that does not match is final (no layout to check).
-  const fin = advance({ k: "finishing", im: row("uploading"), legacy: true, repaired: false }, { c: "finish" }, refused(400, "invalid_request", "send again"));
-  assert.deepEqual([fin.state.k, fin.notice], ["interrupted", { n: "error", message: "send again" }]);
-  // Processing: the import is polled, its step never known; publication brings its report at once.
-  const proc: JobState = { k: "processing", im: row("processing"), phase: null, legacy: true };
-  const p = advance(proc, { c: "progress" }, ok(row("processing")));
-  assert.deepEqual([p.state.k, (p.state as { phase: unknown }).phase, p.after], ["processing", null, 1000]);
-  const pub = advance(proc, { c: "progress" }, ok(row("published", { result: {} })));
-  assert.deepEqual([pub.state.k, pub.next.c], ["published", "stop"]);
-  // At mount: an interrupted upload on an old server has no Cancel (legacy).
+test("an import gone answers 404 to its chunks, its progress and a cancel: it is shown gone, with no other request", () => {
+  const proc: JobState = { k: "processing", im: row("processing"), phase: null };
+  for (const [st, cmd] of [[uploading([]), { c: "received" }], [proc, { c: "progress" }], [{ k: "interrupted", im: row("uploading") }, { c: "cancel", restart: false }]] as const) {
+    const g = advance(st as JobState, cmd as never, refused(404, "not_found"));
+    assert.deepEqual([g.state.k, g.next.c], ["gone", "stop"], cmd.c);
+  }
+  // At mount, an interrupted upload asks for its chunks; an import gone meanwhile is shown gone.
   const m = mount(row("uploading"));
-  assert.equal(m.state.k, "interrupted");
+  assert.deepEqual([m.state.k, m.next.c], ["interrupted", "received"]);
   const r = mountReceived(m.state as JobState & { k: "interrupted" }, refused(404, "not_found"));
-  assert.deepEqual(r.next, { c: "get", probe: true });
-  const legacy = advance(m.state, { c: "get", probe: true }, ok(row("uploading")));
-  assert.deepEqual([legacy.state.k, (legacy.state as { legacy: boolean }).legacy, legacy.next.c], ["interrupted", true, "stop"]);
-  // A cancel the old server does not know keeps the upload interrupted.
-  const c = advance({ k: "interrupted", im: row("uploading"), legacy: true }, { c: "cancel", restart: false }, refused(404, "not_found"));
-  assert.equal(c.state.k, "interrupted");
+  assert.deepEqual([r.state.k, r.next.c], ["gone", "stop"]);
 });
 
 test("progress not known is not zero; the refresh is followed every 3 s until done, expired or unavailable", () => {
-  const proc: JobState = { k: "processing", im: row("processing"), phase: null, legacy: false };
+  const proc: JobState = { k: "processing", im: row("processing"), phase: null };
   assert.equal(progressLine(proc)?.text, "Importing…");
   assert.equal(progressLine({ ...proc, phase: { phase: "importing", done: 0, total: 16 } } as JobState)?.text, "Importing… 0 of 16 podcasts");
   assert.equal(progressLine({ ...proc, phase: { phase: "reading", done: 0, total: 0 } } as JobState)?.text, "Importing…");
@@ -183,7 +168,7 @@ test("backoff: 1 s doubling to 30 s, never below Retry-After", () => {
   assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 20].map((n) => backoff(n)), [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
   assert.equal(backoff(1, 12), 12000);
   assert.equal(backoff(6, 5), 30000);
-  const s = advance({ k: "processing", im: row("processing"), phase: null, legacy: false }, { c: "progress" }, { ok: false, kind: "ambiguous", retryAfter: 9 }, 0);
+  const s = advance({ k: "processing", im: row("processing"), phase: null }, { c: "progress" }, { ok: false, kind: "ambiguous", retryAfter: 9 }, 0);
   assert.deepEqual([s.after, s.waiting, s.next.c], [9000, true, "progress"]);
 });
 
@@ -197,10 +182,10 @@ test("terminal and waiting-for-the-person states release the rows and the unload
   for (const s of on) assert.deepEqual([guarded(s), busy(s)], [true, true], s.k);
   const off: JobState[] = [
     { k: "idle" },
-    { k: "processing", im: row("processing"), phase: null, legacy: false },
-    { k: "published", im: row("published"), legacy: false },
+    { k: "processing", im: row("processing"), phase: null },
+    { k: "published", im: row("published") },
     { k: "failed", im: row("failed", { reason: "invalid_file: x" }) },
-    { k: "interrupted", im: row("uploading"), legacy: false },
+    { k: "interrupted", im: row("uploading") },
     { k: "mismatch", im: row("uploading"), why: "layout" },
     { k: "gone" },
   ];
@@ -208,19 +193,18 @@ test("terminal and waiting-for-the-person states release the rows and the unload
   // An error while sending leaves the upload continuable, the prompt off.
   const err = advance(uploading([1]), { c: "put", n: 1 }, refused(507, "insufficient_space", "no room"));
   assert.deepEqual([err.state.k, guarded(err.state), err.notice], ["interrupted", false, { n: "error", message: "no room" }]);
-  const gone = advance({ k: "processing", im: row("processing"), phase: null, legacy: false }, { c: "progress" }, refused(404, "not_found"));
-  assert.deepEqual(gone.next, { c: "get", probe: true });
-  assert.equal(advance({ k: "processing", im: row("processing"), phase: null, legacy: false }, { c: "get", probe: true }, refused(404, "not_found")).state.k, "gone");
-  assert.equal(advance({ k: "processing", im: row("processing"), phase: null, legacy: false }, { c: "progress" }, ok(row("failed", { reason: "x" }))).state.k, "failed");
+  assert.equal(advance({ k: "processing", im: row("processing"), phase: null }, { c: "progress" }, refused(404, "not_found")).state.k, "gone");
+  assert.equal(advance({ k: "processing", im: row("processing"), phase: null }, { c: "get" }, refused(404, "not_found")).state.k, "gone");
+  assert.equal(advance({ k: "processing", im: row("processing"), phase: null }, { c: "progress" }, ok(row("failed", { reason: "x" }))).state.k, "failed");
 });
 
 test("a wrong file leaves the upload untouched: another size at once, another fingerprint after reading, before any request", () => {
-  const s: JobState = { k: "interrupted", im: row("uploading"), legacy: false };
+  const s: JobState = { k: "interrupted", im: row("uploading") };
   assert.deepEqual(chooseCheck(s, { name: "x.db", size: size + 1, kind: "android_db" }), { n: "wrong_file", expected: "AntennaPodBackup.db" });
   assert.deepEqual(chooseCheck(s, { name: "x.opml", size, kind: "opml" }), { n: "wrong_file", expected: "AntennaPodBackup.db" });
   assert.equal(chooseCheck(s, { name: "same.db", size, kind: "android_db" }), undefined);
   assert.deepEqual(chooseCheck({ k: "idle" }, { name: "huge.db", size: 3 * 2 ** 30, kind: "android_db" }), { n: "error", message: "too_large" });
-  const hashing: JobState & { k: "hashing" } = { k: "hashing", file: { name: "same.db", size, kind: "android_db" }, read: size, resume: { im: row("uploading"), legacy: false } };
+  const hashing: JobState & { k: "hashing" } = { k: "hashing", file: { name: "same.db", size, kind: "android_db" }, read: size, resume: { im: row("uploading") } };
   const wrong = hashed(hashing, "0".repeat(64));
   assert.deepEqual([wrong.state.k, wrong.next.c, wrong.notice], ["interrupted", "stop", { n: "wrong_file", expected: "AntennaPodBackup.db" }]);
   assert.equal((wrong.state as { im: ImportRow }).im.import_id, "i1");
@@ -269,7 +253,7 @@ test("answers whose parts are malformed are not taken: the step, the refresh and
   assert.equal(parseImport(row("published", { result: { imported: { podcasts: 1 } } })), undefined);
   assert.equal(parseImport(row("published", { result: { ...result, skipped: [{}] } })), undefined);
   assert.equal(parseImport(row("published", { result: "cut" })), undefined);
-  // What is not carried: absent on an older server's report; checked whole when present.
+  // What is not carried: absent from an OPML import's report (and an Android result recorded before it was reported); checked whole when present.
   const nc = { podcasts: [{ title: "x", source_feed_id: 2, settings: ["playback_speed"] }], episode_auto_download_off: 3 };
   assert.ok(parseImport(row("published", { result: { ...result, not_carried: nc } })));
   assert.equal(parseImport(row("published", { result: { ...result, not_carried: { ...nc, episode_auto_download_off: -1 } } })), undefined);

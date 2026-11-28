@@ -7,6 +7,7 @@ import { retainedEntries, takeSuccessor } from "../src/journal/successor.ts";
 import { recover, recoveryProblems, recoveryState, type RecoveryResult, type RecoveryTransport } from "../src/journal/recovery.ts";
 import { defaultBounds } from "../src/journal/pusher.ts";
 import { ApiError } from "../src/api/http.ts";
+import { registered } from "./profile.ts";
 
 let n = 0;
 const device = { name: "Browser", app_version: "1", capabilities: [] };
@@ -16,8 +17,7 @@ const note = (text: string) => ({ type: "test.note", targets: [], payload: { tex
 async function restored(texts: string[], opts: { secrets?: boolean } = {}) {
   const db = await openDB(indexedDB, `recovery-${++n}`);
   const account = crypto.randomUUID();
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => (r.registered = true));
+  await registered(db, account);
   const a = await newAuthor(db, account);
   const receipts: { install_seq: number; receipt: Receipt }[] = [];
   const ops: string[] = [];
@@ -332,8 +332,7 @@ test("the changes kept as problems are listed by kind, reason and time, never wi
 test("a profile with nothing acknowledged before the restore sends no recovery request", async () => {
   const db = await openDB(indexedDB, `recovery-${++n}`);
   const account = crypto.randomUUID();
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => (r.registered = true));
+  await registered(db, account);
   await takeSuccessor(db, account, async () => {}, { from: (await installation(db, account)).install_id, freshNonce: false, device, recovery: true });
   const { api, calls } = fake(() => "need", () => ({}));
   const out = await recover(db, account, api);
@@ -347,8 +346,7 @@ test("a profile with nothing acknowledged before the restore sends no recovery r
 test("a recovery waits while its successor handoff is under way, then runs once the handoff finishes", async () => {
   const db = await openDB(indexedDB, `recovery-${++n}`);
   const account = crypto.randomUUID();
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => (r.registered = true));
+  await registered(db, account);
   const a = await newAuthor(db, account);
   const e = await append(db, account, a.author_id, note("acknowledged before the restore"));
   await acknowledge(db, account, [{ install_seq: e.install_seq, receipt: { op_id: e.op_id, content_hash: "h", outcome: "applied", normalized_time: 1, epoch: 1, seq: 9, index: 0, key_id: "k", mac: "m" } }], { log_id: "old", epoch: 1 });
@@ -458,8 +456,7 @@ test("a recovery the server no longer has open is opened again, once per attempt
 async function inFlight() {
   const db = await openDB(indexedDB, `recovery-${++n}`);
   const account = crypto.randomUUID();
-  const first = await installation(db, account);
-  await updateInstallation(db, account, (r) => (r.registered = true));
+  const first = await registered(db, account);
   const a = await newAuthor(db, account);
   const sent = await append(db, account, a.author_id, note("pushed before the restore, its answer delayed"));
   const receipt: Receipt = { op_id: sent.op_id, content_hash: "h-late", outcome: "applied", normalized_time: 1, epoch: 1, seq: 7, index: 0, key_id: "k", mac: "m-late" };
@@ -509,8 +506,7 @@ test("an original receipt that arrives while a recovery is finishing is recovere
 async function restoredWithLate() {
   const db = await openDB(indexedDB, `recovery-${++n}`);
   const account = crypto.randomUUID();
-  const first = await installation(db, account);
-  await updateInstallation(db, account, (r) => (r.registered = true));
+  const first = await registered(db, account);
   const a = await newAuthor(db, account);
   const acked = await append(db, account, a.author_id, note("acknowledged before the restore"));
   await acknowledge(db, account, [{ install_seq: acked.install_seq, receipt: { op_id: acked.op_id, content_hash: "h0", outcome: "applied", normalized_time: 1, epoch: 1, seq: 5, index: 0, key_id: "k", mac: "m" } }], { log_id: "old", epoch: 1 });

@@ -1,11 +1,12 @@
 // The shared contract vectors of NotTennaPod-Server (contract/vectors) that the web client's own
 // code must reproduce: canonical JSON and the content hash of the facts it writes, and the cursors
-// it decodes (PROTOCOL §16). The vectors are read from the server checkout (NTP_SERVER, default
-// ../NotTennaPod-Server). Without NTP_SERVER and without that checkout the tests are skipped and
-// say so; with NTP_SERVER set, missing vectors fail.
+// it decodes (PROTOCOL §16); and the copies of its queue vectors kept in test/vectors (so the queue
+// tests run without a server checkout), which must be the server's. The vectors are read from the
+// server checkout (NTP_SERVER, default ../NotTennaPod-Server). Without NTP_SERVER and without that
+// checkout the tests are skipped and say so; with NTP_SERVER set, missing vectors fail.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { base64url, canonical, contentHash, utf8 } from "../src/journal/jcs.ts";
@@ -108,4 +109,13 @@ test("cursor: valid cursors decode to their lineage and position; every invalid 
     valid++;
   }
   assert.ok(valid >= 3 && invalid >= 10, `${valid} valid, ${invalid} invalid`);
+});
+
+test("queue vectors: the copies in test/vectors are the server's, byte for byte, and all of them", { skip }, () => {
+  const copies = join(root, "test", "vectors");
+  const queue = (d: string) => readdirSync(d).filter((f) => /^queue_.*\.json$/.test(f)).sort();
+  const server = queue(dir);
+  assert.ok(server.length > 0, `${dir} has no queue vectors`);
+  assert.deepEqual(queue(copies), server, "the same queue vectors in either place");
+  for (const f of server) assert.ok(readFileSync(join(copies, f)).equals(readFileSync(join(dir, f))), `test/vectors/${f} differs from the server's`);
 });

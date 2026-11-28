@@ -613,6 +613,8 @@ test("the administrator's Server section shows the backups, the keys and how to 
   await expect(section.getByText(/^This server has no saved recovery key\./)).toBeVisible();
   await section.getByText("Instructions").click();
   await expect(section.getByText(/tailscale serve --bg http:\/\/127\.0\.0\.1:8080/)).toBeVisible();
+  await expect(section.getByText(/docker exec -it nottennapod nottennapod-server restore --from/)).toBeVisible();
+  await expect(section.getByText(/service install|service update|service stop/)).toHaveCount(0);
 });
 
 test("Server section: Back up now makes a compressed backup, and the copies never deleted automatically are listed", async () => {

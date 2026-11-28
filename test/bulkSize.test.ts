@@ -2,13 +2,14 @@ import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDB, req, tx, type AuthorRow, type EntryRow, type Fact, type InstallationRow } from "../src/journal/db.ts";
-import { append, appendAll, entries, FactTooLarge, installation, journalStores, maxFactBytes, newAuthor, unacknowledged, updateInstallation, type FactBody } from "../src/journal/journal.ts";
+import { append, appendAll, entries, FactTooLarge, journalStores, maxFactBytes, newAuthor, unacknowledged, type FactBody } from "../src/journal/journal.ts";
 import { defaultBounds, pushAll, type PushResponse, type PushResult } from "../src/journal/pusher.ts";
 import { canonical, utf8 } from "../src/journal/jcs.ts";
 import * as act from "../src/app/actions.ts";
 import { restoreAt, savedIndexes } from "../src/app/queueOps.ts";
 import { between, compareKeys, keyString, parseKey, uuidValue, type QueueKey } from "../src/queue/keys.ts";
 import type { EpisodeRow } from "../src/api/views.ts";
+import { cursor, registered as register, tabSync } from "./profile.ts";
 
 // A list action on a power user's library (PROTOCOL §6.13): any number of
 // episodes goes as facts the server accepts, journaled together before the
@@ -23,8 +24,6 @@ IDBDatabase.prototype.transaction = function (this: IDBDatabase & { _rawDatabase
   return transaction.apply(this, args);
 } as IDBDatabase["transaction"];
 
-const LOG = "6a1f0e2c-1111-4222-8333-944455556666";
-const cursor = (seq: number) => Buffer.from(JSON.stringify({ digest: "0".repeat(64), epoch: 1, log_id: LOG, seq })).toString("base64url");
 const hex = (i: number, n: number) => i.toString(16).padStart(n, "0");
 
 /** episode is a NEW episode as a list shows it, with occurrence evidence of a realistic size. */
@@ -128,11 +127,7 @@ test("Remove all from inbox at 100,000 NEW episodes: facts the server accepts, a
   const name = `bulk-${crypto.randomUUID()}`;
   let db = await openDB(indexedDB, name);
   const account = crypto.randomUUID();
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = cursor(1);
-  });
+  await register(db, account, { cursor: cursor(1) });
   const author = await newAuthor(db, account);
   const episodes = Array.from({ length: 100_000 }, (_, i) => episode(i));
   const inbox = new Set(episodes.map((e) => e.episode_id));
@@ -157,11 +152,7 @@ test("Remove all from inbox at 100,000 NEW episodes: facts the server accepts, a
 test("a fact no request can carry is refused before it is journaled, and later changes are sent", async () => {
   const db = await openDB(indexedDB, `bulk-${crypto.randomUUID()}`);
   const account = crypto.randomUUID();
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = cursor(1);
-  });
+  await register(db, account, { cursor: cursor(1) });
   const author = await newAuthor(db, account);
   const huge = Array.from({ length: 20_000 }, (_, i) => episode(i));
   // A queue sort names the whole queue in one fact: it cannot be split.
@@ -215,11 +206,7 @@ async function previousAppend(db: IDBDatabase, account: string, authorId: string
 async function registered(name = `bulk-${crypto.randomUUID()}`) {
   const db = await openDB(indexedDB, name);
   const account = crypto.randomUUID();
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = cursor(1);
-  });
+  await register(db, account, { cursor: cursor(1) });
   const author = await newAuthor(db, account);
   return { name, db, account, author };
 }
@@ -277,9 +264,8 @@ test("an unsent fact no request can carry, of an action that is not split, is ke
   const channel = globalThis.BroadcastChannel;
   (globalThis as Record<string, unknown>).BroadcastChannel = undefined;
   try {
-    const { Sync } = await import("../src/app/sync.ts");
     const author = await newAuthor(db, p.account);
-    const tab = new Sync({ db, account: { account_id: p.account, namespace: "n", username: "u", is_admin: false }, author, installation: await installation(db, p.account) });
+    const tab = await tabSync(db, p.account, author);
     tab.schedule(0);
     for (let i = 0; i < 1000 && !tab.unsendable.get(); i++) await new Promise((r) => setTimeout(r, 1));
     assert.equal(tab.unsendable.get(), true);

@@ -11,9 +11,10 @@ import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDB, type EntryRow } from "../src/journal/db.ts";
-import { acknowledge, append, entries, installation, newAuthor, updateInstallation } from "../src/journal/journal.ts";
+import { acknowledge, append, entries, newAuthor } from "../src/journal/journal.ts";
 import { keepaliveBytes } from "../src/journal/pusher.ts";
 import { FakeServer } from "./fakeServer.ts";
+import { cursor as cursorAt, lineage, registered, tabSync } from "./profile.ts";
 
 (globalThis as Record<string, unknown>).BroadcastChannel = undefined;
 class FakeEventSource extends EventTarget {
@@ -23,10 +24,8 @@ class FakeEventSource extends EventTarget {
 }
 const page = new EventTarget();
 Object.assign(globalThis, { EventSource: FakeEventSource, window: page, document: Object.assign(new EventTarget(), { visibilityState: "visible" }) });
-const { Sync } = await import("../src/app/sync.ts");
 
-const lineage = { log_id: "6a1f0e2c-1111-4222-8333-944455556666", epoch: 1 };
-const cursor = Buffer.from(JSON.stringify({ digest: "0".repeat(64), epoch: lineage.epoch, log_id: lineage.log_id, seq: 1 })).toString("base64url");
+const cursor = cursorAt();
 const note = (text = "") => ({ type: "test.note", targets: [], payload: { text } });
 
 /** The server (its session rules: fakeServer.ts), the facts it consumed once each by op ID, and the keepalive pushes sent; `down` fails the tab's ordinary pushes. */
@@ -78,12 +77,7 @@ const asJournaled = (es: EntryRow[]) => es.map((e) => ({ install_seq: e.install_
 test("a page going away starts its keepalive push at once, from the journal's unsent facts prepared while it lived", async () => {
   const account = crypto.randomUUID();
   const db = await openDB(indexedDB, "leaving");
-  const first = await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = cursor;
-    r.lineage = lineage;
-  });
+  const first = await registered(db, account, { cursor, lineage });
   server.fake = new FakeServer(account, first.install_id, first.instance_nonce);
   const author = await newAuthor(db, account);
   const acked = await append(db, account, author.author_id, note());
@@ -92,7 +86,7 @@ test("a page going away starts its keepalive push at once, from the journal's un
   await append(db, account, author.author_id, note());
   const unsent = async () => (await entries(db, account)).filter((e) => !e.receipt);
 
-  const tab = new Sync({ db, account: { account_id: account, namespace: "n", username: "u", is_admin: false }, author, installation: await installation(db, account) } as never);
+  const tab = await tabSync(db, account, author);
   const stop = tab.start(); // its push fails (the network is down), and the departure's push is prepared after it
   let sent: ReturnType<typeof leave> = null;
   await until(() => (sent = leave()) !== null, "pagehide starts the keepalive request before anything else can run");

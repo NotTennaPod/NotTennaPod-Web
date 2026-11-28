@@ -4,6 +4,7 @@
 // while the tab is hidden (once when it shows again); a failed re-read is
 // retried with backoff until one succeeds. Nothing in flight is aborted: a
 // head that arrives meanwhile is read once more after it.
+import { nextBackoff } from "../util/backoff.ts";
 
 /** HeadLike is a head's lineage and position. */
 export interface HeadLike {
@@ -55,8 +56,6 @@ export class Rereader {
   #timer: unknown = undefined;
   #backoff = 0;
   #stopped = false;
-  /** reads counts the reads begun (for tests and budgets). */
-  reads = 0;
 
   constructor(d: ReaderDeps) {
     this.#d = d;
@@ -128,7 +127,6 @@ export class Rereader {
     const covers = this.#d.known();
     const ac = new AbortController();
     this.#flight = ac;
-    this.reads++;
     let retry = false;
     this.#d
       .read(ac.signal)
@@ -155,7 +153,7 @@ export class Rereader {
         if (this.#flight === ac) this.#flight = null;
         if (this.#stopped) return;
         if (retry && this.#due()) {
-          this.#backoff = Math.min(60_000, this.#backoff ? this.#backoff * 2 : 2_000);
+          this.#backoff = nextBackoff(this.#backoff);
           this.#timer = (this.#d.setTimeout ?? setTimeout)(() => {
             this.#timer = undefined;
             this.#pump();

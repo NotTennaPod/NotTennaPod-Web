@@ -67,7 +67,7 @@ export function useReader(read: (signal: AbortSignal) => Promise<HeadLike | null
   return reader;
 }
 
-/** apply shows a view's answer if it may be shown: its lineage accepted, at or after the head shown. */
+/** acceptable tells whether a view's answer may be shown: its lineage accepted, at or after the head shown. */
 export async function acceptable(sync: Sync, head: Head, shown: Head | undefined, signal: AbortSignal): Promise<boolean> {
   if (!(await sync.accepts(head))) return false;
   return !signal.aborted && headAtLeast(head, shown);

@@ -6,8 +6,8 @@
 import { ApiError } from "../api/http.ts";
 import { resplit } from "../app/actions.ts";
 import { req, tx, type EntryRow, type InstallationRow, type Receipt } from "./db.ts";
-import { acknowledge, framingOf, markWaiting, maxFactBytes, maxUnframedFactBytes, recordParts, replaceEntry, unacknowledged, updateInstallation } from "./journal.ts";
-import { base64url, canonical, contentHash, utf8 } from "./jcs.ts";
+import { acknowledge, framingOf, markWaiting, maxFactBytes, maxUnframedFactBytes, recordParts, replaceEntry, unsent, updateInstallation } from "./journal.ts";
+import { base64url, canonical, contentHash, jsonBytes, utf8 } from "./jcs.ts";
 
 export interface PushResult {
   install_seq: number;
@@ -47,7 +47,7 @@ export interface PushOutcome {
   acknowledged: number;
   remaining: number;
   waiting: string[] | null; // dependencies the server waits for
-  /** too_large: an unsent entry no request can carry, of an action that cannot be split; it and the entries after it are kept. */
+  /** too_large: an unsent entry no request can carry (an action that cannot be split, or an operation over the request bound, or one the server refused as too large, alone); it and the entries after it are kept. */
   stopped: null | "paused" | "no_cursor" | "unregistered" | "conflict" | "lineage_mismatch" | "lineage_unknown" | "too_large";
   partsStored?: boolean; // a framed fact made progress
 }
@@ -99,61 +99,114 @@ async function partsOf(db: IDBDatabase, e: EntryRow, bounds: Bounds): Promise<{ 
 }
 
 /**
+ * oneRequest asks journal.unsent for entries while one request could still
+ * carry another: fewer than `operations`, and fewer than `bytes` of facts as
+ * JSON (each character a byte at least, so never fewer bytes than counted).
+ */
+function oneRequest(operations: number, bytes: number): (front: EntryRow[]) => boolean {
+  let read = 0;
+  let size = 0;
+  return (front) => {
+    for (; read < front.length; read++) size += JSON.stringify(front[read]!.fact).length;
+    return front.length < operations && size <= bytes;
+  };
+}
+
+/**
+ * pushBody is a push as it is sent: the installation's cursor and
+ * acknowledged prefix, the operations, and the secrets of the entries they
+ * carry beside them (PROTOCOL §7.2).
+ */
+function pushBody(inst: InstallationRow, operations: Record<string, unknown>[], carried: EntryRow[]): Record<string, unknown> {
+  const body: Record<string, unknown> = { cursor: inst.cursor, install_id: inst.install_id, acked_install_seq: inst.acked_install_seq, operations };
+  const secrets = carried.flatMap((e) => e.secrets ?? []);
+  if (secrets.length) body.secrets = secrets;
+  return body;
+}
+
+const wholeOperation = (e: EntryRow) => ({ install_seq: e.install_seq, fact: e.fact });
+
+/**
+ * wholePush is the push of the whole facts at the front of pending: as many
+ * as fit `limit` bytes of body, everything in it measured (the envelope, each
+ * operation and the secrets beside it), at most maxOperations, and none from
+ * a fact sent in parts on. Null when not even the first fits.
+ */
+function wholePush(inst: InstallationRow, pending: EntryRow[], limit: number, maxOperations: number, maxUnframed: number): Record<string, unknown> | null {
+  const bodyOf = (n: number) => {
+    const sent = pending.slice(0, n);
+    return pushBody(inst, sent.map(wholeOperation), sent);
+  };
+  // The body's size as JSON writes it: the empty push, then each operation and
+  // each secret with its comma (the first secret with the `,"secrets":[]` member).
+  let bytes = jsonBytes(bodyOf(0));
+  let secrets = 0;
+  let n = 0;
+  for (const e of pending) {
+    if (n >= maxOperations || utf8(canonical(e.fact)).length > maxUnframed) break;
+    const own = e.secrets ?? [];
+    const size = jsonBytes(wholeOperation(e)) + (n > 0 ? 1 : 0) + own.reduce((k, x, i) => k + jsonBytes(x) + (secrets + i > 0 ? 1 : 13), 0);
+    if (bytes + size > limit) break;
+    bytes += size;
+    secrets += own.length;
+    n++;
+  }
+  // The body itself is the verdict.
+  while (n > 0 && jsonBytes(bodyOf(n)) > limit) n--;
+  return n > 0 ? bodyOf(n) : null;
+}
+
+/**
  * pushOnce sends one request of the account's unacknowledged entries and
  * records the results. Call it again while it acknowledges or stores parts.
  */
 export async function pushOnce(db: IDBDatabase, account: string, send: Transport, bounds: Bounds = defaultBounds): Promise<PushOutcome> {
-  const inst = (await tx(db, ["installations"], "readonly", (t) => req(t.objectStore("installations").get(account)))) as
-    | InstallationRow
-    | undefined;
+  // The installation and the front of what it has unsent, read together: as much as one request can carry.
+  const read = await tx(db, ["installations", "journal"], "readonly", async (t) => {
+    const inst = (await req(t.objectStore("installations").get(account))) as InstallationRow | undefined;
+    if (!inst || !inst.registered) return null;
+    return { inst, ...(await unsent(t, inst, oneRequest(bounds.max_operations, bounds.max_request_bytes))) };
+  });
   const out: PushOutcome = { acknowledged: 0, remaining: 0, waiting: null, stopped: null };
-  if (!inst || !inst.registered) return { ...out, stopped: "unregistered" };
-  const pending = (await unacknowledged(db, account)).filter((e) => e.install_id === inst.install_id && e.install_seq > inst.acked_install_seq);
-  out.remaining = pending.length;
-  if (pending.length === 0) return out;
+  if (!read) return { ...out, stopped: "unregistered" };
+  const { inst, front: pending, count } = read;
+  out.remaining = count;
+  if (count === 0) return out;
   if (inst.paused) return { ...out, stopped: "paused" };
   if (!inst.cursor) return { ...out, stopped: "no_cursor" };
 
   // One request: whole facts in slot order, or one part of a framed fact.
-  const operations: Record<string, unknown>[] = [];
-  let bytes = 512;
-  for (const e of pending) {
-    const size = utf8(canonical(e.fact)).length;
-    if (size > bounds.max_unframed_fact_bytes) {
-      if (operations.length > 0) break; // a framed fact goes alone
-      if (!sendable(size, bounds)) {
-        // An action an earlier version journaled as one fact, before list actions
-        // were split: it becomes the facts this version journals for it, in its
-        // place, and is sent as they are. One that cannot be split is kept, and
-        // so is everything after it; the tab says the changes cannot be sent.
-        const parts = resplit(e.fact);
-        if (!parts || !(await replaceEntry(db, account, e, parts))) return { ...out, stopped: "too_large" };
-        return pushOnce(db, account, send, bounds);
-      }
-      const { transaction_id, present, hash, parts } = await partsOf(db, e, bounds);
-      const index = parts.findIndex((_, i) => !present.includes(i));
-      const i = index < 0 ? parts.length - 1 : index;
-      operations.push({
-        install_seq: e.install_seq,
-        part: { transaction_id, part_index: i, part_count: parts.length, content_hash: hash, data: base64url(parts[i]!) },
-      });
-      break;
+  const first = pending[0]!;
+  const size = utf8(canonical(first.fact)).length;
+  let body: Record<string, unknown> | null;
+  if (size > bounds.max_unframed_fact_bytes) {
+    if (!sendable(size, bounds)) {
+      // An action an earlier version journaled as one fact, before list actions
+      // were split: it becomes the facts this version journals for it, in its
+      // place, and is sent as they are. One that cannot be split is kept, and
+      // so is everything after it; the tab says the changes cannot be sent.
+      const parts = resplit(first.fact);
+      if (!parts || !(await replaceEntry(db, account, first, parts))) return { ...out, stopped: "too_large" };
+      return pushOnce(db, account, send, bounds);
     }
-    if (operations.length >= bounds.max_operations || bytes + size + 64 > bounds.max_request_bytes) break;
-    operations.push({ install_seq: e.install_seq, fact: e.fact });
-    bytes += size + 64;
-  }
-
-  const secrets = pending
-    .filter((e) => operations.some((o) => o.install_seq === e.install_seq))
-    .flatMap((e) => e.secrets ?? []);
-  const body: Record<string, unknown> = { cursor: inst.cursor, install_id: inst.install_id, acked_install_seq: inst.acked_install_seq, operations };
-  if (secrets.length) body.secrets = secrets;
+    const { transaction_id, present, hash, parts } = await partsOf(db, first, bounds);
+    const index = parts.findIndex((_, i) => !present.includes(i));
+    const i = index < 0 ? parts.length - 1 : index;
+    const part = { transaction_id, part_index: i, part_count: parts.length, content_hash: hash, data: base64url(parts[i]!) };
+    body = pushBody(inst, [{ install_seq: first.install_seq, part }], [first]);
+    if (jsonBytes(body) > bounds.max_request_bytes) body = null;
+  } else body = wholePush(inst, pending, bounds.max_request_bytes, bounds.max_operations, bounds.max_unframed_fact_bytes);
+  // Not even the first operation fits a request: it is kept, and so is
+  // everything after it (slots are sent in order); the tab says so.
+  if (!body) return { ...out, stopped: "too_large" };
   let res: PushResponse;
   try {
     res = await send(body);
   } catch (e) {
     if (e instanceof ApiError) {
+      // One operation (a fact or a part) the server refuses as too large, alone: no
+      // request can carry it to this server. It is kept, and so is everything after it.
+      if (e.status === 413 && (body.operations as unknown[]).length === 1) return { ...out, stopped: "too_large" };
       switch (e.code) {
         case "lineage_mismatch":
           return { ...out, stopped: "lineage_mismatch" };
@@ -222,33 +275,23 @@ export const keepaliveBytes = 60 << 10;
  * now (paused, no cursor, or a handoff or a restore's recovery goes first).
  * The facts stay journaled until a push's answer acknowledges them.
  */
-export async function leavingPush(db: IDBDatabase, account: string, limit = keepaliveBytes): Promise<Record<string, unknown> | null> {
-  const inst = (await tx(db, ["installations"], "readonly", (t) => req(t.objectStore("installations").get(account)))) as InstallationRow | undefined;
+export function leavingPush(db: IDBDatabase, account: string, limit = keepaliveBytes): Promise<Record<string, unknown> | null> {
+  return tx(db, leavingStores, "readonly", (t) => leavingPushIn(t, account, limit));
+}
+
+/** The stores leavingPushIn reads. */
+export const leavingStores = ["installations", "journal"];
+
+/**
+ * leavingPushIn is leavingPush read in t (which must include leavingStores): in
+ * the transaction that journals a checkpoint, it is the departure's push with
+ * that checkpoint, ready when its commit is (Player's `prepared`).
+ */
+export async function leavingPushIn(t: IDBTransaction, account: string, limit = keepaliveBytes): Promise<Record<string, unknown> | null> {
+  const inst = (await req(t.objectStore("installations").get(account))) as InstallationRow | undefined;
   if (!inst || !inst.registered || inst.paused || !inst.cursor || inst.successor || (inst.recovery && !inst.recovery.finished)) return null;
-  const pending = (await unacknowledged(db, account)).filter((e) => e.install_id === inst.install_id && e.install_seq > inst.acked_install_seq);
-  const bodyOf = (sent: EntryRow[]) => {
-    const body: Record<string, unknown> = {
-      cursor: inst.cursor,
-      install_id: inst.install_id,
-      acked_install_seq: inst.acked_install_seq,
-      operations: sent.map((e) => ({ install_seq: e.install_seq, fact: e.fact })),
-    };
-    const secrets = sent.flatMap((e) => e.secrets ?? []);
-    if (secrets.length) body.secrets = secrets;
-    return body;
-  };
-  const size = (v: unknown) => utf8(JSON.stringify(v)).length;
-  // Counted generously (a comma for each, the secrets' member), then checked exactly.
-  let bytes = size(bodyOf([])) + 14;
-  let n = 0;
-  for (const e of pending) {
-    if (n >= defaultBounds.max_operations) break;
-    bytes += size({ install_seq: e.install_seq, fact: e.fact }) + 1 + (e.secrets ?? []).reduce((k, x) => k + size(x) + 1, 0);
-    if (bytes > limit) break; // a fact sent in parts never fits: the facts before it go
-    n++;
-  }
-  while (n > 0 && size(bodyOf(pending.slice(0, n))) > limit) n--;
-  return n > 0 ? bodyOf(pending.slice(0, n)) : null;
+  const { front } = await unsent(t, inst, oneRequest(defaultBounds.max_operations, limit));
+  return wholePush(inst, front, limit, defaultBounds.max_operations, defaultBounds.max_unframed_fact_bytes);
 }
 
 /** pushAll pushes until nothing more can be pushed now. */

@@ -25,7 +25,7 @@ test("the podcasts with changed settings and the episodes kept from automatic do
   assert.deepEqual(notCarriedText({ podcasts: [], episode_auto_download_off: 1 })?.podcasts, []);
 });
 
-test("nothing is said when nothing stays behind, or an older server's report has no such part", () => {
+test("nothing is said when nothing stays behind, or a report has no such part (an OPML import's)", () => {
   assert.equal(notCarriedText({ podcasts: [], episode_auto_download_off: 0 }), undefined);
   assert.equal(notCarriedText(undefined), undefined);
   assert.equal(notCarriedText(null), undefined);

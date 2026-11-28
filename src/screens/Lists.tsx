@@ -3,7 +3,7 @@
 // FavoritesFragment, PlaybackHistoryFragment).
 import { useRef, useState } from "preact/hooks";
 import { t, plural, type StringKey } from "../i18n.ts";
-import { reads, type EpisodeRow, type Records, type Summary } from "../api/views.ts";
+import { reads, type Records, type Summary } from "../api/views.ts";
 import { useSync } from "../app/context.ts";
 import * as act from "../app/actions.ts";
 import { Confirm, Empty, Menu, RefreshBar, Toolbar, refreshItem, type MenuItem } from "../ui/components.tsx";
@@ -13,7 +13,6 @@ import { sortQueueNow, wholeQueue } from "../app/queueOps.ts";
 import { useView } from "../app/useView.ts";
 import type { SortOrder as SortOrderName } from "../queue/sort.ts";
 import { EpisodeList, usePaged } from "../ui/EpisodeList.tsx";
-import { removeFromInbox } from "../ui/episodeActions.ts";
 import { useLocalSetting } from "../ui/settings.ts";
 import { exportBeforeCut } from "../player/instance.ts";
 import { track } from "../ui/progress.ts";
@@ -289,14 +288,5 @@ export function History() {
         />
       )}
     </section>
-  );
-}
-
-export function InboxBulkRemove({ episodes }: { episodes: EpisodeRow[] }) {
-  const sync = useSync();
-  return (
-    <button class="text-button" onClick={() => void track(removeFromInbox(sync, episodes))}>
-      {t("remove_inbox_label")}
-    </button>
   );
 }

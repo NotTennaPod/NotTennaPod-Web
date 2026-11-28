@@ -26,6 +26,9 @@ export function utf8(s: string): Uint8Array {
   return encoder.encode(s);
 }
 
+/** jsonBytes is a value's size as a request carries it (JSON.stringify, UTF-8): the measure of every request against the server's bound. */
+export const jsonBytes = (v: unknown) => utf8(JSON.stringify(v)).length;
+
 /** contentHash is a fact's content hash: lowercase hex SHA-256 of its canonical bytes. */
 export async function contentHash(fact: unknown): Promise<string> {
   return sha256Hex(utf8(canonical(fact)));

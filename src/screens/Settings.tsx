@@ -310,9 +310,9 @@ interface ServiceReport {
     write_check: string;
   } | null;
   refresh?: { due_now: number; running: number; last_wake: number };
-  /** The copies never deleted automatically (older servers send neither). */
-  manual_backups?: Use;
-  pre_restore?: Use;
+  /** The copies never deleted automatically. */
+  manual_backups: Use;
+  pre_restore: Use;
   warnings: string[];
 }
 
@@ -411,8 +411,8 @@ function ServerSection() {
           )}
         </>
       )}
-      {!!r.manual_backups?.count && <p dir="auto">{w("server_manual_backups", String(r.manual_backups.count), bytes(r.manual_backups.bytes))}</p>}
-      {!!r.pre_restore?.count && <p dir="auto">{w("server_pre_restore", String(r.pre_restore.count), bytes(r.pre_restore.bytes))}</p>}
+      {!!r.manual_backups.count && <p dir="auto">{w("server_manual_backups", String(r.manual_backups.count), bytes(r.manual_backups.bytes))}</p>}
+      {!!r.pre_restore.count && <p dir="auto">{w("server_pre_restore", String(r.pre_restore.count), bytes(r.pre_restore.bytes))}</p>}
       <BackupNow onDone={() => void reload()} />
       {r.keys_exported_at ? (
         <div class="server-keys">
@@ -458,10 +458,10 @@ function ServerSection() {
       )}
       <details>
         <summary>{w("server_instructions")}</summary>
-        <p dir="auto">{w("server_howto_service", r.data_dir)}</p>
+        <p dir="auto">{w("server_howto_update")}</p>
         <p dir="auto">{w("server_howto_backups")}</p>
         <p dir="auto">{w("server_howto_tailscale")}</p>
-        <p dir="auto">{w("server_howto_restore", r.data_dir)}</p>
+        <p dir="auto">{w("server_howto_restore")}</p>
       </details>
     </section>
   );

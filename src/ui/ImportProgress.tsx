@@ -29,7 +29,7 @@ export function ImportProgress({ view }: { view: job.JobView }) {
   const line = progressLine(s);
   const im = "im" in s ? s.im : undefined;
   const report: ImportStatus | undefined = s.k === "published" || s.k === "failed" ? (s.im as ImportStatus) : undefined;
-  const cancellable = (s.k === "uploading" && !s.legacy) || (s.k === "interrupted" && !s.legacy) || s.k === "mismatch";
+  const cancellable = s.k === "uploading" || s.k === "interrupted" || s.k === "mismatch";
   const restart = s.k === "mismatch" && job.canRestart();
   return (
     <>
@@ -42,7 +42,6 @@ export function ImportProgress({ view }: { view: job.JobView }) {
           )}
           {line && <p dir="auto">{line.text}</p>}
           {line?.bar && <progress value={line.max ? line.value : undefined} max={line.max || undefined} aria-label={line.text} />}
-          {s.k === "interrupted" && s.legacy && <p dir="auto">{w("import_legacy_cancel")}</p>}
           {view.waiting && <p class="secondary">{w("import_waiting")}</p>}
         </div>
       )}

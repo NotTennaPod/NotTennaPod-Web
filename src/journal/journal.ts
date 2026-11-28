@@ -273,6 +273,35 @@ export async function unacknowledged(db: IDBDatabase, account: string): Promise<
 }
 
 /**
+ * unsent is what a push reads of the journal, in t (which must include the
+ * journal): the installation's entries without a receipt above its
+ * acknowledged prefix, in slot order. It reads them from the front while
+ * `more` asks for another (an entry with a receipt is passed over, not ended
+ * on), and counts them all by key (db.ts's indexes), never reading the rest.
+ */
+export async function unsent(t: IDBTransaction, inst: InstallationRow, more: (front: EntryRow[]) => boolean): Promise<{ front: EntryRow[]; count: number }> {
+  const journal = t.objectStore("journal");
+  const above = IDBKeyRange.bound([inst.account_id, inst.install_id, inst.acked_install_seq + 1], [inst.account_id, inst.install_id, Infinity]);
+  const all = await req(journal.index("slot").count(above));
+  const receipted = await req(journal.index("receipted").count(above));
+  const front: EntryRow[] = [];
+  if (all > receipted) {
+    await new Promise<void>((resolve, reject) => {
+      const c = journal.index("slot").openCursor(above);
+      c.onsuccess = () => {
+        const cursor = c.result;
+        if (!cursor || !more(front)) return resolve();
+        const e = cursor.value as EntryRow;
+        if (!e.receipt) front.push(e);
+        cursor.continue();
+      };
+      c.onerror = () => reject(c.error);
+    });
+  }
+  return { front, count: all - receipted };
+}
+
+/**
  * acknowledge stores receipts and advances the contiguous acknowledged
  * prefix. installId is the installation the request was sent under: a late
  * answer to a predecessor's request acknowledges nothing of its successor's.
@@ -422,11 +451,6 @@ export async function outcomeShown(db: IDBDatabase, account: string, opId: strin
       }
     }
   });
-}
-
-/** pendingCount is how many of the account's actions are not yet acknowledged. */
-export async function pendingCount(db: IDBDatabase, account: string): Promise<number> {
-  return (await unacknowledged(db, account)).length;
 }
 
 /** framingOf returns the entry's framing transaction, allocating it once across tabs (it is never reframed). */

@@ -2,9 +2,9 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "e2e",
-  // The journeys need a real server; they run with playwright.journeys.config.ts,
-  // and the web actor's test with playwright.acceptance.config.ts.
-  testIgnore: [/journeys\.spec\.ts$/, /acceptance\//],
+  // Show notes only, rendered by their own small server: every other suite needs a real
+  // NotTennaPod-Server and runs with its own config (journeys, player, layout, acceptance).
+  testMatch: /shownotes\.spec\.ts$/,
   forbidOnly: true,
   timeout: 0, // no time limit on a test; each wait has its own
   reporter: [["list"]],

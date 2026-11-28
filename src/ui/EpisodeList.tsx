@@ -4,8 +4,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { t, w } from "../i18n.ts";
-import type { EpisodeRow, ListPage } from "../api/views.ts";
-import { ApiError } from "../api/http.ts";
+import type { EpisodeRow } from "../api/views.ts";
 import { useSync } from "../app/context.ts";
 import { linkProps, pathOf } from "../app/router.ts";
 import { Cover } from "./Cover.tsx";

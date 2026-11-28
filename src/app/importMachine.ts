@@ -59,7 +59,7 @@ function entries(v: unknown): boolean {
   return v === null || v === undefined || (Array.isArray(v) && v.every((e) => isObject(e) && typeof e.title === "string"));
 }
 
-/** notCarried: what a backup held that stays on each device (absent from an older server's report). */
+/** notCarried: what a backup held that stays on each device (absent from an OPML import's report, and from an Android result the server recorded before it reported it). */
 function notCarried(v: unknown): boolean {
   return v === undefined || (isObject(v) && count(v.episode_auto_download_off) && Array.isArray(v.podcasts) &&
     v.podcasts.every((p) => isObject(p) && typeof p.title === "string" && (p.url === undefined || typeof p.url === "string") &&
@@ -168,17 +168,17 @@ export type Notice =
 
 export type JobState =
   | { k: "idle" }
-  | { k: "hashing"; file: FileInfo; read: number; resume?: { im: ImportRow; legacy: boolean } }
+  | { k: "hashing"; file: FileInfo; read: number; resume?: { im: ImportRow } }
   | { k: "reserving"; file: FileInfo; fingerprint: string }
   /** repaired: sending the chunks a finish found missing (once); refused: a chunk the server refused, the layout being checked. */
-  | { k: "uploading"; im: ImportRow; sent: number; missing: number[]; legacy: boolean; repaired?: boolean; refused?: string }
-  | { k: "finishing"; im: ImportRow; legacy: boolean; repaired: boolean }
-  | { k: "processing"; im: ImportRow; phase: Phase | null; legacy: boolean }
+  | { k: "uploading"; im: ImportRow; sent: number; missing: number[]; repaired?: boolean; refused?: string }
+  | { k: "finishing"; im: ImportRow; repaired: boolean }
+  | { k: "processing"; im: ImportRow; phase: Phase | null }
   /** published: its report fetched (report), then its first refresh followed while it runs. */
-  | { k: "published"; im: ImportRow; refresh?: RefreshProgress; legacy: boolean }
+  | { k: "published"; im: ImportRow; refresh?: RefreshProgress }
   | { k: "failed"; im: ImportRow }
   /** The account has an upload this tab is not sending: choosing the same file continues it. */
-  | { k: "interrupted"; im: ImportRow; legacy: boolean }
+  | { k: "interrupted"; im: ImportRow }
   /** The upload's chunks cannot be continued (another chunking, or a damaged chunk): only starting again. */
   | { k: "mismatch"; im: ImportRow; why: "layout" | "damaged" }
   | { k: "gone" };
@@ -187,7 +187,7 @@ export type Command =
   | { c: "hash" }
   | { c: "reserve" }
   | { c: "current" }
-  | { c: "get"; probe?: boolean }
+  | { c: "get" }
   | { c: "received" }
   | { c: "put"; n: number }
   | { c: "finish" }
@@ -262,23 +262,17 @@ function reservingAgain(im: ImportRow): JobState {
 }
 
 /** adopt is the step for an import as the server reports it. */
-export function adopt(im: ImportRow, legacy: boolean): Step {
+export function adopt(im: ImportRow): Step {
   switch (im.status) {
     case "uploading":
-      return legacy ? putAll(im) : { state: { k: "uploading", im, sent: 0, missing: [], legacy }, next: { c: "received" } };
+      return { state: { k: "uploading", im, sent: 0, missing: [] }, next: { c: "received" } };
     case "processing":
-      return { state: { k: "processing", im, phase: null, legacy }, next: { c: "progress" } };
+      return { state: { k: "processing", im, phase: null }, next: { c: "progress" } };
     case "published":
-      return { state: { k: "published", im, legacy }, next: { c: "report" } };
+      return { state: { k: "published", im }, next: { c: "report" } };
     case "failed":
       return im.reason === "cancelled" ? { state: { k: "idle" }, next: stop, notice: { n: "cancelled" } } : { state: { k: "failed", im }, next: stop };
   }
-}
-
-/** putAll sends every chunk (an old server cannot say which it holds). */
-function putAll(im: ImportRow): Step {
-  const missing = [...Array(chunkCount(im.size)).keys()];
-  return { state: { k: "uploading", im, sent: 0, missing, legacy: true }, next: { c: "put", n: missing[0]! } };
 }
 
 function sentOf(size: number, missing: number[]): number {
@@ -293,8 +287,8 @@ function fromReceived(im: ImportRow, chunks: [number, number][], repairing: bool
   if (!missing) return { state: { k: "mismatch", im, why: "layout" }, next: stop };
   // Every chunk is there, yet the file did not match: one of them was damaged.
   if (repairing && missing.length === 0) return { state: { k: "mismatch", im, why: "damaged" }, next: stop };
-  if (missing.length === 0) return { state: { k: "finishing", im, legacy: false, repaired: repairing }, next: { c: "finish" } };
-  return { state: { k: "uploading", im, sent: sentOf(im.size, missing), missing, legacy: false, repaired: repairing }, next: { c: "put", n: missing[0]! } };
+  if (missing.length === 0) return { state: { k: "finishing", im, repaired: repairing }, next: { c: "finish" } };
+  return { state: { k: "uploading", im, sent: sentOf(im.size, missing), missing, repaired: repairing }, next: { c: "put", n: missing[0]! } };
 }
 
 /** ownsFile: the state is this tab's own upload, whose file it holds. */
@@ -306,23 +300,19 @@ function ownsFile(s: JobState): boolean {
 function errorStep(s: JobState, r: { message: string }): Step {
   const im = imOf(s);
   const notice: Notice = { n: "error", message: r.message };
-  if (im && (s.k === "uploading" || s.k === "finishing" || s.k === "interrupted")) return { state: { k: "interrupted", im, legacy: legacyOf(s) }, next: stop, notice };
+  if (im && (s.k === "uploading" || s.k === "finishing" || s.k === "interrupted")) return { state: { k: "interrupted", im }, next: stop, notice };
   return { state: { k: "idle" }, next: stop, notice };
 }
 
 /** adoptHere adopts the server's state of the import; an upload continues only where this tab holds its file. */
-function adoptHere(s: JobState, cur: ImportRow, legacy: boolean): Step {
-  if (cur.status === "uploading" && !ownsFile(s)) return { state: { k: "interrupted", im: cur, legacy }, next: stop };
-  return adopt(cur, legacy);
+function adoptHere(s: JobState, cur: ImportRow): Step {
+  if (cur.status === "uploading" && !ownsFile(s)) return { state: { k: "interrupted", im: cur }, next: stop };
+  return adopt(cur);
 }
 
 /** imOf is the import a state is about. */
 export function imOf(s: JobState): ImportRow | undefined {
   return "im" in s ? s.im : undefined;
-}
-
-function legacyOf(s: JobState): boolean {
-  return "legacy" in s ? s.legacy : false;
 }
 
 /**
@@ -337,7 +327,6 @@ export function advance(s: JobState, cmd: Command, out: Outcome<unknown>, attemp
     return { state: s, next: cmd, after: backoff(attempt + 1, out.retryAfter), waiting: true };
   }
   const im = imOf(s);
-  const legacy = legacyOf(s);
   const refused = out.ok ? undefined : out;
   const value: unknown = out.ok ? out.value : undefined;
   const gone: Step = { state: { k: "gone" }, next: stop };
@@ -347,24 +336,20 @@ export function advance(s: JobState, cmd: Command, out: Outcome<unknown>, attemp
         if (refused.status === 409 && refused.code === "import_exists") return { state: s, next: { c: "current" } };
         return errorStep(s, refused);
       }
-      return adopt(value as ImportRow, false);
+      return adopt(value as ImportRow);
     }
     case "current": {
       if (refused) return errorStep(s, refused);
       const cur = (value as { import: ImportRow | null }).import;
       if (!cur) return { state: { k: "idle" }, next: stop };
       // Another file's import: shown, never continued with this tab's file.
-      const step = cur.status === "uploading" ? { state: { k: "interrupted", im: cur, legacy: false } as JobState, next: stop } : adopt(cur, false);
+      const step = cur.status === "uploading" ? { state: { k: "interrupted", im: cur } as JobState, next: stop } : adopt(cur);
       return { ...step, notice: { n: "other_import", file: cur.file_name } };
     }
     case "received": {
-      if (refused) {
-        // A 404 is an old server without the route, or an import gone: the import itself tells which.
-        if (refused.status === 404) return { state: s, next: { c: "get", probe: true } };
-        return errorStep(s, refused);
-      }
+      if (refused) return refused.status === 404 ? gone : errorStep(s, refused);
       const p = value as Progress;
-      if (p.status !== "uploading") return adoptHere(s, p, legacy);
+      if (p.status !== "uploading") return adoptHere(s, p);
       const step = fromReceived(p, p.received!.chunks, s.k === "finishing");
       // A chunk the server refused although the layout matches is not sent again.
       if (s.k === "uploading" && s.refused !== undefined && step.state.k !== "mismatch") return errorStep(s, { message: s.refused });
@@ -372,75 +357,65 @@ export function advance(s: JobState, cmd: Command, out: Outcome<unknown>, attemp
     }
     case "get": {
       if (refused) return refused.status === 404 ? gone : errorStep(s, refused);
-      // The import exists but its progress route does not: an old server.
-      const cur = value as ImportRow;
-      return adoptHere(s, cur, cmd.probe ? true : legacy);
+      return adoptHere(s, value as ImportRow);
     }
     case "put": {
       if (s.k !== "uploading") return { state: s, next: stop };
       if (refused) {
         if (refused.status === 409) return { state: s, next: { c: "get" } };
         if (refused.status === 404) return gone;
-        if (refused.status === 400 && !legacy) return { state: { ...s, refused: refused.message }, next: { c: "received" } };
+        if (refused.status === 400) return { state: { ...s, refused: refused.message }, next: { c: "received" } };
         return errorStep(s, refused);
       }
       const missing = s.missing.filter((n) => n !== cmd.n);
       const sent = s.sent + expected(s.im.size, cmd.n);
       if (missing.length) return { state: { ...s, missing, sent }, next: { c: "put", n: missing[0]! } };
-      return { state: { k: "finishing", im: s.im, legacy: s.legacy, repaired: s.repaired ?? false }, next: { c: "finish" } };
+      return { state: { k: "finishing", im: s.im, repaired: s.repaired ?? false }, next: { c: "finish" } };
     }
     case "finish": {
       if (refused) {
         if (refused.status === 404) return gone;
         if (refused.status === 400 && s.k === "finishing") {
-          // The file does not match: an old server can only say so; a new one shows what it holds:
-          // missing chunks are sent once, a damaged one means starting again (never another finish).
-          if (legacy) return errorStep(s, refused);
+          // The file does not match: what the server holds shows why: missing chunks are
+          // sent once, a damaged one means starting again (never another finish).
           if (s.repaired) return { state: { k: "mismatch", im: s.im, why: "damaged" }, next: stop };
           return { state: s, next: { c: "received" } };
         }
         return errorStep(s, refused);
       }
-      return adopt(value as ImportRow, legacy);
+      return adopt(value as ImportRow);
     }
     case "cancel": {
       if (refused) {
         // Not uploading any more (another tab finished it): its state is adopted; no new reservation.
         if (refused.status === 409) return { state: s, next: { c: "get" } };
-        if (refused.status === 404) return im && legacy ? { state: { k: "interrupted", im, legacy: true }, next: stop } : gone;
+        if (refused.status === 404) return gone;
         return errorStep(s, refused);
       }
       const cur = value as ImportRow;
-      if (cur.status !== "failed") return adoptHere(s, cur, legacy);
+      if (cur.status !== "failed") return adoptHere(s, cur);
       // Start again: the same file (the cancelled import's, which it matched) is reserved anew, sending as from the start.
       if (cmd.restart && im) return { state: reservingAgain(im), next: { c: "reserve" } };
       return { state: { k: "idle" }, next: stop, notice: { n: "cancelled" } };
     }
     case "progress": {
-      if (refused) {
-        if (refused.status === 404) return im && !legacy ? { state: s, next: { c: "get", probe: true } } : gone;
-        return errorStep(s, refused);
-      }
+      if (refused) return refused.status === 404 ? gone : errorStep(s, refused);
       const p = value as Progress;
       if (s.k === "published") {
         const st: JobState = { ...s, refresh: p.refresh };
         return following(st) ? { state: st, next: { c: "progress" }, after: 3000 } : { state: st, next: stop };
       }
       if (p.status === "processing") {
-        return { state: { k: "processing", im: p, phase: legacy ? null : (p.processing ?? null), legacy }, next: { c: "progress" }, after: 1000 };
+        return { state: { k: "processing", im: p, phase: p.processing ?? null }, next: { c: "progress" }, after: 1000 };
       }
-      if (p.status === "published") {
-        // An old server answers the whole import here, its report included.
-        if (legacy) return { state: { k: "published", im: p, legacy }, next: stop };
-        return { state: { k: "published", im: p, refresh: p.refresh, legacy }, next: { c: "report" } };
-      }
-      return adoptHere(s, p, legacy);
+      if (p.status === "published") return { state: { k: "published", im: p, refresh: p.refresh }, next: { c: "report" } };
+      return adoptHere(s, p);
     }
     case "report": {
       if (refused) return refused.status === 404 ? gone : errorStep(s, refused);
       if (s.k !== "published") return { state: s, next: stop };
       const st: JobState = { ...s, im: value as ImportRow };
-      if (legacy || (s.refresh && !following(st))) return { state: st, next: stop };
+      if (s.refresh && !following(st)) return { state: st, next: stop };
       // The refresh is followed from the report's progress on (or asked for, when not known yet).
       return { state: st, next: { c: "progress" }, after: s.refresh ? 3000 : 0 };
     }
@@ -455,29 +430,28 @@ export function mount(cur: ImportRow | null): Step {
   if (!cur) return { state: { k: "idle" }, next: stop };
   switch (cur.status) {
     case "uploading":
-      // Its chunks are asked for: whether this server can say which it holds, and cancel.
-      return { state: { k: "interrupted", im: cur, legacy: false }, next: { c: "received" } };
+      // Its chunks are asked for: what the server holds of it.
+      return { state: { k: "interrupted", im: cur }, next: { c: "received" } };
     case "published":
       // The answer holds the report already: only the refresh is asked for.
-      return { state: { k: "published", im: cur, legacy: false }, next: { c: "progress" } };
+      return { state: { k: "published", im: cur }, next: { c: "progress" } };
     case "failed":
       return cur.reason === "cancelled" ? { state: { k: "idle" }, next: stop } : { state: { k: "failed", im: cur }, next: stop };
     default:
-      return adopt(cur, false);
+      return adopt(cur);
   }
 }
 
 /**
  * mountReceived is the step for an interrupted upload's chunks, asked for at
- * mount: they tell whether this server can cancel (an old one has no such
- * route); an import gone or moved on is adopted.
+ * mount: an import gone or moved on is adopted.
  */
 export function mountReceived(s: JobState & { k: "interrupted" }, out: Outcome<unknown>): Step {
   if (!out.ok && out.kind === "auth") return { state: s, next: stop, detach: true };
-  if (!out.ok && out.kind === "refused" && out.status === 404) return { state: s, next: { c: "get", probe: true } };
+  if (!out.ok && out.kind === "refused" && out.status === 404) return { state: { k: "gone" }, next: stop };
   if (!out.ok) return { state: s, next: stop }; // shown as interrupted; Cancel is offered
   const p = out.value as Progress;
-  if (p.status !== "uploading") return adoptHere(s, p, false);
+  if (p.status !== "uploading") return adoptHere(s, p);
   return { state: { ...s, im: p }, next: stop };
 }
 
@@ -496,10 +470,9 @@ export function hashed(s: JobState & { k: "hashing" }, fingerprint: string): Ste
   const r = s.resume;
   if (r) {
     if (fingerprint !== r.im.fingerprint) {
-      return { state: { k: "interrupted", im: r.im, legacy: r.legacy }, next: stop, notice: { n: "wrong_file", expected: r.im.file_name } };
+      return { state: { k: "interrupted", im: r.im }, next: stop, notice: { n: "wrong_file", expected: r.im.file_name } };
     }
-    if (r.legacy) return putAll(r.im);
-    return { state: { k: "uploading", im: r.im, sent: 0, missing: [], legacy: false }, next: { c: "received" } };
+    return { state: { k: "uploading", im: r.im, sent: 0, missing: [] }, next: { c: "received" } };
   }
   return { state: { k: "reserving", file: s.file, fingerprint }, next: { c: "reserve" } };
 }

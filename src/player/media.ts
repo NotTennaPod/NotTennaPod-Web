@@ -6,12 +6,10 @@
 // (mse.ts). Media Session metadata and actions where the browser has them.
 import type { EpisodeInfo, Media, MediaListener } from "./engine.ts";
 import { Feed, mediaSourceFor, type FeedOptions } from "./mse.ts";
+import { firstBackoffMs, nextBackoff } from "../util/backoff.ts";
 
 const metadataWaitMs = 15_000;
 const playWaitMs = 30_000;
-/** A dropped connection is asked about again with the views' backoff (2, 4 … 60 s), and at once when the browser comes online. */
-const connectionWaitMs = 2_000;
-const connectionWaitMaxMs = 60_000;
 const mediaErrNetwork = 2; // MediaError.MEDIA_ERR_NETWORK
 
 /** Descriptor is the server's answer on how to play an episode (PROTOCOL §13). */
@@ -128,12 +126,12 @@ export class AudioMedia implements Media {
   #mimesAsked: Promise<void> | null = null;
   #feed: Feed | null = null; // a compatibility stream fed through Media Source Extensions (mse.ts)
   #feedOptions: FeedOptions;
-  #sources: Sources | null;
+  #sources: Sources;
   #failures: DirectFailures | null;
   #l: MediaListener | null = null;
   lastError: string | null = null;
 
-  constructor(rate: number, sources: Sources | null = null, opts: { feed?: FeedOptions; failures?: DirectFailures } = {}) {
+  constructor(rate: number, sources: Sources, opts: { feed?: FeedOptions; failures?: DirectFailures } = {}) {
     this.#sources = sources;
     this.#rate = rate;
     this.#feedOptions = opts.feed ?? {};
@@ -197,7 +195,7 @@ export class AudioMedia implements Media {
   /** #profiles learns the output profiles' full types once, for the MediaSource's type check. */
   #profiles(): Promise<void> {
     this.#mimesAsked ??= (async () => {
-      for (const p of (await this.#sources?.profiles?.()) ?? []) this.#mimes.set(p.name, p.mime);
+      for (const p of (await this.#sources.profiles?.()) ?? []) this.#mimes.set(p.name, p.mime);
     })().catch(() => {
       this.#mimesAsked = null;
     });
@@ -207,7 +205,7 @@ export class AudioMedia implements Media {
   #capabilities(): Promise<Record<string, string>> {
     this.#caps ??= (async () => {
       const out: Record<string, string> = {};
-      for (const c of (await this.#sources?.capabilities()) ?? []) out[c] = this.el.canPlayType(c);
+      for (const c of await this.#sources.capabilities()) out[c] = this.el.canPlayType(c);
       return out;
     })().catch(() => {
       this.#caps = null;
@@ -235,12 +233,12 @@ export class AudioMedia implements Media {
     const remembered = this.#failures?.has(episodeId) ? { direct_failed: true } : {};
     const body = { capabilities, start_ms: Math.max(0, Math.round(position)), ...remembered, ...extra };
     try {
-      return await this.#sources!.describe(episodeId, body);
+      return await this.#sources.describe(episodeId, body);
     } catch (e) {
       const retry = (e as { retryAfter?: number; code?: string }).retryAfter;
       if (retry !== undefined && retry <= 10) {
         await new Promise((r) => setTimeout(r, retry * 1000));
-        return this.#sources!.describe(episodeId, body);
+        return this.#sources.describe(episodeId, body);
       }
       throw e;
     }
@@ -250,7 +248,7 @@ export class AudioMedia implements Media {
   #use(d: Descriptor, position: number): string {
     this.#desc = d;
     if (d.mode === "unsupported") throw new Error(d.message ?? "unsupported");
-    if (d.mode === "failed") throw new Error(d.error ? this.#sources!.wording(d.error) : "failed");
+    if (d.mode === "failed") throw new Error(d.error ? this.#sources.wording(d.error) : "failed");
     if (!d.url) throw new Error("no media address");
     if (d.mode === "compat") {
       this.#offset = d.offset_ms;
@@ -326,16 +324,7 @@ export class AudioMedia implements Media {
     this.#loading = true;
     try {
       const episode = this.#episodeOf(key);
-      if (!episode || !this.#sources) {
-        this.#desc = null;
-        this.#offset = 0;
-        this.#pendingSeek = position;
-        const ok = await this.#setSource(key);
-        if (!current()) throw superseded();
-        if (!ok) throw new Error("media error");
-        if ((await this.#reach(null, false, current)) === "superseded") throw superseded();
-        return;
-      }
+      if (!episode) throw new Error("media: not an episode's source");
       const d = await this.#describe(episode, position);
       if (!current()) throw superseded();
       let url = this.#use(d, position);
@@ -384,10 +373,10 @@ export class AudioMedia implements Media {
    * playback never starts at 0:00 while the player shows the position.
    * Metadata not loaded yet leaves the position pending, for the listener.
    */
-  async #reach(episode: string | null, compatAsked: boolean, current: () => boolean): Promise<"ok" | "failed" | "superseded"> {
+  async #reach(episode: string, compatAsked: boolean, current: () => boolean): Promise<"ok" | "failed" | "superseded"> {
     const at = this.#pendingSeek;
     if (at === null || this.el.readyState < HTMLMediaElement.HAVE_METADATA) return "ok";
-    if (!episode || compatAsked || this.#compat || this.#elementSeeks(at) || !this.#reloads()) {
+    if (compatAsked || this.#compat || this.#elementSeeks(at) || !this.#reloads()) {
       this.#moveElement(at);
       return "ok";
     }
@@ -424,7 +413,7 @@ export class AudioMedia implements Media {
   /** #reloads says whether a position the element cannot reach can be played by reloading: the server describes the episode. */
   #reloads(): boolean {
     const mode = this.#desc?.mode;
-    return !!this.#sources && !!this.#key && this.#episodeOf(this.#key) !== null && (mode === "direct" || mode === "relay" || mode === "compat");
+    return !!this.#key && (mode === "direct" || mode === "relay" || mode === "compat");
   }
 
   /** #movePending moves the element to its pending position outside a load: itself, or by reloading where it cannot. */
@@ -628,7 +617,7 @@ export class AudioMedia implements Media {
    */
   async #ended(): Promise<void> {
     const d = this.#desc;
-    if (!d || d.mode === "direct" || !this.#sources || !d.url) {
+    if (!d || d.mode === "direct" || !d.url) {
       this.#l?.ended();
       return;
     }
@@ -669,7 +658,7 @@ export class AudioMedia implements Media {
    */
   async #errored(): Promise<void> {
     const d = this.#desc;
-    if (!d || !this.#sources) {
+    if (!d) {
       this.#l?.error();
       return;
     }
@@ -698,7 +687,7 @@ export class AudioMedia implements Media {
   /** #offline says whether this device is offline: the browser says so, or the app's own server does not answer either. */
   async #offline(): Promise<boolean> {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
-    return this.#sources?.reachable ? !(await this.#sources.reachable()) : false;
+    return this.#sources.reachable ? !(await this.#sources.reachable()) : false;
   }
 
   /** #own makes a recovery of the source broken at position the newest: it holds the position (a seek moves it) until it plays on. */
@@ -762,7 +751,7 @@ export class AudioMedia implements Media {
    * recovery takes it over: what it learns later changes nothing, and only
    * the recovery that owns the wait ends it.
    */
-  async #rideOut(id: number, delay = connectionWaitMs): Promise<void> {
+  async #rideOut(id: number, delay = firstBackoffMs): Promise<void> {
     const owns = () => this.#owns(id) && this.#wantsPlay;
     let wake = () => {};
     this.#riding = () => wake();
@@ -780,7 +769,7 @@ export class AudioMedia implements Media {
           wake = () => {};
           if (!owns()) return;
         }
-        delay = Math.min(connectionWaitMaxMs, Math.max(connectionWaitMs, delay * 2));
+        delay = nextBackoff(delay);
         const offline = await this.#offline();
         if (!owns()) return;
         if (offline) continue;
@@ -804,7 +793,7 @@ export class AudioMedia implements Media {
           return;
         }
         this.lastError = null; // a dropped connection is no failure to report
-        delay = connectionWaitMs;
+        delay = firstBackoffMs;
       }
     } finally {
       globalThis.removeEventListener?.("online", online);

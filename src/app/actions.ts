@@ -262,15 +262,6 @@ export function setQueuePolicy(
   return { type: "account.set_queue_policy", targets: [{ entity: "account", id: account }], payload: change, dependencies: provenance(observed, ["queue_policy"]) };
 }
 
-export function setDiscoveryPolicy(account: string, action: "inbox" | "queue" | "nothing", observed: Records = {}): FactBody {
-  return {
-    type: "account.set_discovery_policy",
-    targets: [{ entity: "account", id: account }],
-    payload: { new_episodes_action: action },
-    dependencies: provenance(observed, ["discovery_policy"]),
-  };
-}
-
 // ---- podcasts (5)
 
 function podcastTarget(p: PodcastRow): Target[] {

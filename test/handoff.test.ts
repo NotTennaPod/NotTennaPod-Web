@@ -8,10 +8,11 @@ import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDB, type InstallationRow } from "../src/journal/db.ts";
-import { acknowledge, append, entries, installation, newAuthor, updateInstallation } from "../src/journal/journal.ts";
+import { acknowledge, append, entries, installation, newAuthor } from "../src/journal/journal.ts";
 import { takeSuccessor } from "../src/journal/successor.ts";
 import { handlers, post } from "../src/api/http.ts";
 import { FakeServer } from "./fakeServer.ts";
+import { cursor as cursorAt, registered, tabSync } from "./profile.ts";
 
 /** FakeChannel is BroadcastChannel between the tabs of one test. */
 class FakeChannel extends EventTarget {
@@ -34,9 +35,7 @@ const { Sync } = await import("../src/app/sync.ts");
 const { boot, database } = await import("../src/app/boot.ts");
 
 type Lineage = { log_id: string; epoch: number };
-/** cursorOf is a contract cursor: the canonical JSON of {digest, epoch, log_id, seq}, in that order. */
-const cursorOf = (l: Lineage, seq: number) => Buffer.from(JSON.stringify({ digest: "0".repeat(64), epoch: l.epoch, log_id: l.log_id, seq })).toString("base64url");
-const headOf = (l: Lineage, seq: number) => ({ cursor: cursorOf(l, seq), log_id: l.log_id, epoch: l.epoch, seq });
+const headOf = (l: Lineage, seq: number) => ({ cursor: cursorAt(seq, l), log_id: l.log_id, epoch: l.epoch, seq });
 const device = { name: "Browser", app_version: "1", capabilities: [] };
 const note = { type: "test.note", targets: [], payload: {} };
 
@@ -118,18 +117,13 @@ let n = 0;
 async function profile(name = `handoff-${++n}`) {
   const account = crypto.randomUUID();
   const db = await openDB(indexedDB, name);
-  const first = await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = server.head.cursor;
-    r.lineage = { log_id: server.head.log_id, epoch: server.head.epoch };
-  });
+  const first = await registered(db, account, { cursor: server.head.cursor, lineage: { log_id: server.head.log_id, epoch: server.head.epoch } });
   server.fake = new FakeServer(account, first.install_id, first.instance_nonce);
   signedOut = 0;
   const tab = async () => {
     const tdb = await openDB(indexedDB, name);
     const author = await newAuthor(tdb, account);
-    const s = new Sync({ db: tdb, account: { account_id: account, namespace: "n", username: "u", is_admin: false }, author, installation: await installation(tdb, account) });
+    const s = await tabSync(tdb, account, author);
     tabs.push(s);
     return { sync: s, db: tdb };
   };

@@ -16,9 +16,9 @@ import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import { headAtLeast, type EpisodeRow, type Head, type ListPage } from "../api/views.ts";
 import { ApiError } from "../api/http.ts";
 import { useSync } from "../app/context.ts";
-import { acceptable, countersOf, retryable, useReader } from "../app/useView.ts";
+import { countersOf, retryable, useReader } from "../app/useView.ts";
 import { Unreachable } from "../api/http.ts";
-import { sameLineage } from "../app/heads.ts";
+import { newer, sameLineage } from "../app/heads.ts";
 
 export type PageQuery = {
   page_token?: string;
@@ -40,12 +40,6 @@ export const beforeRows = 40;
  * however far the list is scrolled.
  */
 export const maxHeldRows = 2 * windowRows;
-let heldRows = maxHeldRows;
-
-/** setHeldRowsForTesting sets the bound on the rows held, for tests that page far with the screen kept at the top (which scrolling never does). */
-export function setHeldRowsForTesting(n: number): void {
-  heldRows = n;
-}
 
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
 
@@ -71,6 +65,32 @@ interface Held<T> {
   windowed: boolean;
   /** below is the height that stands for the rows below a window (0 when not windowed, or at the end). */
   below: number;
+}
+
+/** Win is a window read anew, before it is placed. */
+type Win<T> = Omit<Held<T>, "spacer" | "perRow" | "below">;
+/** Purpose is why a window is read: the arrival rule's choices that differ by it are listed above `stale`. */
+type Purpose = "reread" | "above" | "below" | "edge";
+type Arrival = "shown" | "stale" | "unacceptable" | "older" | "held" | "missed";
+/**
+ * Place is where a window goes when no row is on screen: `at`, the row to put
+ * where the screen is (null: none, so a scroll under way goes on; absent: the
+ * rows on screen, if any); `perRow`, the spacer's estimate of a row; `edge`,
+ * the top or the end the screen then goes to.
+ */
+interface Place {
+  perRow?: number;
+  at?: { id: string; top: number } | null;
+  edge?: "top" | "end";
+}
+
+/** Command is a Home or End: `n` tells it from a later one; `waiting` is set while it waits for a selection to end. */
+interface Command {
+  n: number;
+  of: unknown;
+  where: "top" | "end";
+  again: boolean;
+  waiting: null | { at: number; moved: boolean; off: () => void };
 }
 
 /** ListWindow is what EpisodeList needs to show a windowed list: the rows above it, and holding it still. */
@@ -217,15 +237,19 @@ export function usePaged<T>(
     keep.current = k < 0 ? null : rows.slice(k, k + 5).map((r) => ({ id: r.dataset.id!, top: r.getBoundingClientRect().top }));
   };
   /**
-   * covers tells whether new rows hold a row on screen now, any of them (as
-   * keeping them in place takes the first it finds): a row removed from the
-   * list is not the screen moving. None on screen: nothing to keep.
+   * misses tells whether an answer misses the screen: rows are on screen
+   * now, none of them is in it (keeping them in place takes the first it
+   * finds), and they are not the rows on screen when it was asked for
+   * (`before`; null: not known, counted as moved). Rows on screen that are
+   * all gone from the answer, the screen unmoved, were removed from the
+   * list: nothing is kept by refusing it. None on screen: nothing to keep.
    */
-  const covers = (rows: T[]) => {
+  const misses = (rows: T[], before: readonly string[] | null) => {
     const now = screenIds(list.current);
-    if (!now.length) return true;
+    if (!now.length) return false;
     const ids = new Set(rows.map(idOf));
-    return now.some((id) => ids.has(id));
+    if (now.some((id) => ids.has(id))) return false;
+    return before === null || now.length !== before.length || now.some((id, i) => id !== before[i]);
   };
   /** measure is the rows' height, measured on the rows shown. */
   const measure = () => {
@@ -250,17 +274,67 @@ export function usePaged<T>(
     live.current = n;
     setState({ held: n, error: undefined, refreshing: false, of: h.of });
   };
-  /** show shows a window read anew (a view at its head): the tab learns the head and its counters. */
-  const show = (n: Omit<Held<T>, "spacer" | "perRow" | "below">, perRow?: number, place?: { id: string; top: number } | null) => {
-    swap(n, perRow, place);
+  /** show shows a window read anew (a view at its head), put as `place` says: the tab learns the head and its counters. */
+  const show = (n: Win<T>, place?: Place) => {
+    if (place?.edge) edge.current = place.edge;
+    swap(n, place?.perRow, place?.at);
     reader.current?.saw(n.head);
     sync.applied(n.head, countersOf({ view: n.view }));
   };
   /** later keeps a newer window for when the hold ends. */
-  const later = (n: Omit<Held<T>, "spacer" | "perRow" | "below">) => {
+  const later = (n: Win<T>) => {
     if (!pending.current || headAtLeast(n.head, pending.current.head)) pending.current = { ...n, spacer: 0, perRow: rowHeight.current, below: 0 };
   };
   const sameHead = (a: Head, b: Head) => sameLineage(a, b) && a.seq === b.seq;
+
+  /**
+   * The arrival rule, once for every read that brings a window (PROTOCOL
+   * §12: an answer is shown only at or after the head shown, and of the
+   * lineage the tab follows). What differs by why the window was read:
+   *
+   * - a re-read (a newer head, a revalidation; the hold's release brings
+   *   what waited as one) is stale only for another query, since it places
+   *   its rows by what is on screen when it arrives and its head must be
+   *   shown; it waits while a selection holds the list; one that misses the
+   *   screen is read again where the screen is;
+   * - rows above and below are stale once another window is shown (where
+   *   they go was reckoned on it); one that misses the screen is dropped,
+   *   as the person left that spacer (it asks again when it is on screen);
+   * - Home and End belong to the command they carry out (`command`): stale
+   *   once a later Home or End supersedes it, not when another window is
+   *   shown (they go to the edge, wherever the list was); one that comes
+   *   back older or of a lineage left is read once more; they are not tried
+   *   against the screen, as the person asked to go there.
+   */
+  const stale = (purpose: Purpose, h: Held<T> | undefined, n: Win<T>, cmd?: number) =>
+    n.of !== key.current || (purpose === "edge" ? command.current?.n !== cmd : purpose !== "reread" && live.current !== h);
+  /** arrive checks the answer's lineage (the one wait), then decides at once. */
+  const arrive = async (purpose: Purpose, h: Held<T> | undefined, n: Win<T>, before: readonly string[] | null, blank: () => Place, signal = new AbortController().signal, cmd?: number): Promise<Arrival> => {
+    if (stale(purpose, h, n, cmd)) return "stale";
+    if (!(await sync.accepts(n.head)) || signal.aborted) return "unacceptable";
+    return decide(purpose, h, n, before, blank, cmd);
+  };
+  /**
+   * decide shows an answer, or says why not, in one step: nothing else is
+   * shown between the head it compares with and the swap, so an older answer
+   * never replaces a newer one shown while it waited to be accepted. Rows on
+   * screen stay where they are; `blank` places the window when none is.
+   */
+  const decide = (purpose: Purpose, h: Held<T> | undefined, n: Win<T>, before: readonly string[] | null, blank: () => Place, cmd?: number): Arrival => {
+    if (stale(purpose, h, n, cmd)) return "stale";
+    const shown = live.current;
+    if (!headAtLeast(n.head, shown?.head)) return "older";
+    if (holding.current && (purpose === "reread" || !shown || !sameHead(n.head, shown.head))) {
+      // A window waits for the selection to end; Home or End waits as the command.
+      if (purpose === "edge") wait(command.current!);
+      else later(n);
+      return "held";
+    }
+    if (purpose !== "edge" && h && misses(n.rows, before)) return "missed";
+    if (purpose === "edge") command.current = null;
+    show(n, purpose !== "edge" && screenIds(list.current).length ? undefined : blank());
+    return "shown";
+  };
 
   /** windowOf is a window from a first request's answer (and the pages that followed it). */
   const windowOf = (page: ListPage<T>, items: T[], next: string | null, limit: number, windowed = anchored): Omit<Held<T>, "spacer" | "perRow" | "below"> => {
@@ -298,11 +372,9 @@ export function usePaged<T>(
       const first = live.current?.of === of ? live.current : undefined;
       if (first) setState((s) => (s.of === of ? { ...s, refreshing: true } : s));
       try {
-        // The screen may move while a window is read: a window that no longer
-        // holds a row on screen is never shown, and is read again where the
-        // screen now is; after two such reads, once scrolling has settled. A
-        // screen that did not move whose rows are all gone from the list has
-        // nothing to keep: the window there is shown.
+        // The screen may move while a window is read: a window that misses
+        // the screen is never shown, and is read again where the screen now
+        // is; after two such reads, once scrolling has settled.
         for (let attempt = 0; ; attempt++) {
           if (attempt >= 2) await scrollSettled(signal);
           const h = live.current?.of === of ? live.current : undefined;
@@ -318,20 +390,9 @@ export function usePaged<T>(
             items.push(...more.items);
             next = more.next_page_token;
           }
-          if (!(await acceptable(sync, page.head, h?.head, signal))) return null;
-          const n = windowOf(page, items, next, q.limit ?? pageRows, anchored && !!h);
-          if (holding.current) {
-            later(n);
-            return page.head;
-          }
-          // What is on screen now, measured at the swap: an answer without any
-          // of it is shown only if the screen did not move (its rows are gone).
-          if (h && !covers(items)) {
-            const now = screenIds(list.current);
-            if (now.length !== before.length || now.some((id, i) => id !== before[i])) continue;
-          }
-          show(n);
-          return page.head;
+          const r = await arrive("reread", h, windowOf(page, items, next, q.limit ?? pageRows, anchored && !!h), before, () => ({}), signal);
+          if (r === "missed") continue;
+          return r === "shown" || r === "held" ? page.head : null;
         }
       } catch (e) {
         if (!signal.aborted) setState((s) => (s.of === of ? { ...s, refreshing: false } : s));
@@ -400,9 +461,26 @@ export function usePaged<T>(
     holding.current = false;
     stopRenewal();
     pending.current = null;
+    dropCommand();
     selOrigin.current = null;
     setLost((n) => n + 1);
     reader.current?.revalidate();
+  };
+
+  /**
+   * readOf reads for the window `h` shows (a page of its view, or a new
+   * window for it): a view_expired ends a selection made on the view shown
+   * and reads it again around the screen (`expired`; an obsolete view's
+   * changes nothing), and answers null.
+   */
+  const readOf = async (h: Held<T>, q: PageQuery): Promise<ListPage<T> | null> => {
+    try {
+      return await load(q, new AbortController().signal);
+    } catch (e) {
+      if (!(e instanceof ApiError && e.code === "view_expired")) throw e;
+      expired(h);
+      return null;
+    }
   };
 
   const loadMore = async () => {
@@ -411,10 +489,11 @@ export function usePaged<T>(
     if (!h || !token || asking.current.has(token)) return;
     asking.current.add(token);
     try {
-      const page = await load({ page_token: token, limit: pageRows }, new AbortController().signal);
-      if (live.current !== h) return; // the view was replaced meanwhile: its pages are obsolete
+      // A page that fails otherwise is asked for again when Load more is.
+      const page = await readOf(h, { page_token: token, limit: pageRows }).catch(() => null);
+      if (!page || live.current !== h) return; // the view was replaced meanwhile: its pages are obsolete
       let n = { ...h, rows: [...h.rows, ...page.items], next: page.next_page_token, below: page.next_page_token ? Math.max(0, Math.round(h.below - page.items.length * h.perRow)) : 0 };
-      const drop = n.rows.length - heldRows;
+      const drop = n.rows.length - maxHeldRows;
       if (drop > 0) {
         // The rows furthest above go; the spacer takes their height (as drawn), and the rows on screen stay in place.
         const shown = rowsOf(list.current);
@@ -424,9 +503,6 @@ export function usePaged<T>(
       }
       live.current = n;
       setState((s) => (s.held === h ? { ...s, held: n } : s));
-    } catch (e) {
-      // Only the view shown is read again; an obsolete page's expiry changes nothing.
-      if (e instanceof ApiError && e.code === "view_expired") expired(h);
     } finally {
       asking.current.delete(token);
     }
@@ -436,9 +512,10 @@ export function usePaged<T>(
    * ofSelection reads rows [from, from + limit) of the view a selection holds, as
    * Select all reads it: walking it from its start by the tokens it gave, so
    * rows let go of above (Load more) come back at the selection's head. The
-   * window it makes continues by the token after its last row.
+   * window it makes continues by the token after its last row. null: the
+   * view expired, or the window, the selection or the query changed meanwhile.
    */
-  const ofSelection = async (h: Held<T>, from: number, limit: number): Promise<Omit<Held<T>, "spacer" | "perRow" | "below">> => {
+  const ofSelection = async (h: Held<T>, from: number, limit: number): Promise<Win<T> | null> => {
     const origin = selOrigin.current ?? h.origin;
     const rows: T[] = [];
     let at = 0; // the index the token reads from
@@ -450,8 +527,11 @@ export function usePaged<T>(
     } else token = origin.token;
     const end = Math.max(from + limit, at);
     while (token && at < end) {
+      // The window, the selection or the query changed: the rest of the walk is not needed.
+      if (live.current !== h || !holding.current || of !== key.current) return null;
       // Pages end where the rows wanted start, and where they end: the token after them is the window's.
-      const page = await load({ page_token: token, limit: Math.min(500, (at < from ? from : end) - at) }, new AbortController().signal);
+      const page = await readOf(h, { page_token: token, limit: Math.min(500, (at < from ? from : end) - at) });
+      if (!page) return null;
       if (at >= from) rows.push(...page.items);
       at += page.items.length;
       token = page.next_page_token;
@@ -476,55 +556,58 @@ export function usePaged<T>(
     // The index the top of the screen is at, by the spacer's rows.
     const at = sp && h.spacer > 0 ? clamp(Math.floor((-sp.top / h.spacer) * h.lo), 0, h.lo) : h.lo;
     const far = h.lo - at > windowRows;
-    try {
-      const top = far && at <= windowRows; // the screen is at the top: the first page
-      if (!far && h.prev && h.prev.at < h.lo && h.lo - h.prev.at + h.rows.length <= heldRows) {
-        // The same view, by the token the server gave: the rows on screen stay.
-        const limit = h.lo - h.prev.at;
-        const page = await load({ page_token: h.prev.token, limit }, new AbortController().signal);
-        if (live.current !== h) return;
-        swap({ ...h, lo: h.prev.at, rows: [...page.items.slice(0, limit), ...h.rows], prev: null });
-        return;
-      }
-      let q: PageQuery;
-      if (top) q = { limit: windowRows };
-      else if (far) q = { anchor_index: at, before: beforeRows, limit: windowRows };
-      else {
-        const before = Math.min(h.lo, pageRows);
-        q = { anchor: idOf(h.rows[0]!), anchor_index: h.lo, before, limit: before + Math.min(h.rows.length, pageRows) };
-      }
-      let n: Omit<Held<T>, "spacer" | "perRow" | "below">;
-      if (holding.current) {
-        // The anchored window's rows, of the selection's view: a newer head's would wait until it ends.
-        n = await ofSelection(h, top ? 0 : Math.max(0, (q.anchor_index ?? 0) - (q.before ?? 0)), q.limit ?? windowRows);
-        if (live.current !== h) return;
-      } else {
-        const page = await load(q, new AbortController().signal);
-        if (live.current !== h) return;
-        if (!(await acceptable(sync, page.head, h.head, new AbortController().signal))) return;
-        if (live.current !== h) return;
-        n = windowOf(page, page.items, page.next_page_token, q.limit ?? pageRows);
-      }
-      // A window read away from what is on screen now is not shown (the screen moved on).
-      if (!covers(n.rows)) return;
-      // While held, only the same head joins (the selection's view stays); a newer one waits.
-      if (holding.current && !sameHead(n.head, h.head)) {
-        later(n);
-        return;
-      }
-      if (top) {
-        // Heading for the top (Home): the first rows, with no correction that would stop a scroll under way.
-        show(n, undefined, screenIds(list.current).length ? undefined : null);
-      } else if (far && sp && !screenIds(list.current).length) {
-        // A jump lands where the screen is: the row at the screen's index takes the place the spacer gave it.
-        const perRow = h.spacer / h.lo;
-        const row = n.rows[at - n.lo];
-        const now = spacer.current?.getBoundingClientRect() ?? sp;
-        show(n, perRow, row ? { id: idOf(row), top: now.top + at * perRow } : undefined);
-      } else show(n); // rows on screen again (the person came back): they stay where they are
-    } catch (e) {
-      if (e instanceof ApiError && e.code === "view_expired") expired(h);
+    const top = far && at <= windowRows; // the screen is at the top: the first page
+    if (!far && h.prev && h.prev.at < h.lo && h.lo - h.prev.at + h.rows.length <= maxHeldRows) {
+      // The same view, by the token the server gave: the rows on screen stay.
+      const limit = h.lo - h.prev.at;
+      const page = await readOf(h, { page_token: h.prev.token, limit });
+      if (!page || live.current !== h) return;
+      swap({ ...h, lo: h.prev.at, rows: [...page.items.slice(0, limit), ...h.rows], prev: null });
+      return;
     }
+    let q: PageQuery;
+    if (top) q = { limit: windowRows };
+    else if (far) q = { anchor_index: at, before: beforeRows, limit: windowRows };
+    else {
+      const before = Math.min(h.lo, pageRows);
+      q = { anchor: idOf(h.rows[0]!), anchor_index: h.lo, before, limit: before + Math.min(h.rows.length, pageRows) };
+    }
+    const before = screenIds(list.current);
+    const n = await readWindow("above", h, q);
+    if (!n) return;
+    await arrive("above", h, n, before, () => {
+      // Heading for the top (Home): the first rows, with no correction that would stop a scroll under way.
+      if (top) return { at: null };
+      if (!far || !sp) return {};
+      // A jump lands where the screen is: the row at the screen's index takes the place the spacer gave it.
+      const perRow = h.spacer / h.lo;
+      const row = n.rows[at - n.lo];
+      const now = spacer.current?.getBoundingClientRect() ?? sp;
+      return { perRow, ...(row ? { at: { id: idOf(row), top: now.top + at * perRow } } : {}) };
+    });
+  };
+
+  /**
+   * readWindow reads the window `q` names, for a navigation from the window
+   * `h`: the server's window at its head, in one read. While a selection
+   * holds the list, that is the selection's view as long as no newer head is
+   * known (the server keeps one view per head and query); rows above at a
+   * newer head (known, or found in the answer) are read from the selection's
+   * view instead (`ofSelection`), while rows below and Home and End wait for
+   * the selection to end (`decide`). null: the view expired.
+   */
+  const readWindow = async (purpose: "above" | "below" | "edge", h: Held<T>, q: PageQuery): Promise<Win<T> | null> => {
+    const read = async () => {
+      const page = await readOf(h, q);
+      return page && windowOf(page, page.items, page.next_page_token, q.limit ?? pageRows, purpose === "above" ? anchored : true);
+    };
+    if (purpose !== "above" || !holding.current) return read();
+    const known = sync.known.get();
+    if (!known || !newer(known, h.head)) {
+      const n = await read();
+      if (!n || !holding.current || sameHead(n.head, h.head)) return n;
+    }
+    return ofSelection(h, Math.max(0, (q.anchor_index ?? 0) - (q.before ?? 0)), q.limit ?? windowRows);
   };
 
   /**
@@ -544,29 +627,17 @@ export function usePaged<T>(
       await loadMore();
       return;
     }
-    try {
-      // Near the end (End), the window reaches it: nothing is left to page in.
-      const q: PageQuery = { anchor_index: at, before: clamp(at - (h.total - windowRows), beforeRows, windowRows), limit: windowRows };
-      const page = await load(q, new AbortController().signal);
-      if (live.current !== h) return;
-      if (!(await acceptable(sync, page.head, h.head, new AbortController().signal))) return;
-      if (live.current !== h) return;
-      const n = windowOf(page, page.items, page.next_page_token, windowRows, true);
-      if (!covers(n.rows)) return;
-      if (holding.current && !sameHead(n.head, h.head)) {
-        later(n);
-        return;
-      }
-      if (screenIds(list.current).length) {
-        show(n); // rows on screen again (the person came back): they stay where they are
-        return;
-      }
+    // Near the end (End), the window reaches it: nothing is left to page in.
+    const q: PageQuery = { anchor_index: at, before: clamp(at - (h.total - windowRows), beforeRows, windowRows), limit: windowRows };
+    const before = screenIds(list.current);
+    const n = await readWindow("below", h, q);
+    if (!n) return;
+    await arrive("below", h, n, before, () => {
+      // The row at the screen's index takes the place the spacer below gave it.
       const row = n.rows[at - n.lo];
       const now = spacerBelow.current?.getBoundingClientRect() ?? sp;
-      show(n, h.perRow, row ? { id: idOf(row), top: now.top + (at - hi) * h.perRow } : null);
-    } catch (e) {
-      if (e instanceof ApiError && e.code === "view_expired") expired(h);
-    }
+      return { perRow: h.perRow, at: row ? { id: idOf(row), top: now.top + (at - hi) * h.perRow } : null };
+    });
   };
 
   const belowBusy = useRef(false);
@@ -592,26 +663,64 @@ export function usePaged<T>(
 
   /** edge: after the next swap, scroll to the top or the end (Home, End). */
   const edge = useRef<"top" | "end" | null>(null);
+  /**
+   * command is the Home or End being carried out: a later one supersedes it.
+   * At a newer head while a selection holds the list it waits (`wait`): when
+   * the selection ends it is carried out, unless the screen moved meanwhile.
+   */
+  const command = useRef<Command | null>(null);
+  const commands = useRef(0);
+  /**
+   * wait keeps a command for the selection's end, with where the page was
+   * scrolled then; any scroll meanwhile marks it moved. Rows on screen cannot
+   * say so: on a spacer there are none, whether or not the person scrolled.
+   */
+  const wait = (c: Command) => {
+    if (c.waiting) return;
+    const w = { at: window.scrollY, moved: false, off: () => window.removeEventListener("scroll", moved) };
+    const moved = () => void (w.moved = true);
+    window.addEventListener("scroll", moved, { passive: true });
+    c.waiting = w;
+  };
+  /** dropCommand lets go of the command, and of its watch on the scroll. */
+  const dropCommand = () => {
+    command.current?.waiting?.off();
+    command.current = null;
+  };
   const toEdge = (where: "top" | "end"): boolean => {
     const h = live.current;
-    if (!h || !h.windowed || (where === "top" ? h.lo === 0 : !h.next)) return false;
-    void (async () => {
-      const q: PageQuery = where === "top" ? { limit: windowRows } : { anchor_index: h.total - 1, before: windowRows - 1, limit: windowRows };
-      try {
-        const page = await load(q, new AbortController().signal);
-        if (live.current !== h || !(await acceptable(sync, page.head, h.head, new AbortController().signal)) || live.current !== h) return;
-        const n = windowOf(page, page.items, page.next_page_token, windowRows, true);
-        if (holding.current && !sameHead(n.head, h.head)) {
-          later(n);
-          return;
-        }
-        edge.current = where;
-        show(n, undefined, null);
-      } catch (e) {
-        if (e instanceof ApiError && e.code === "view_expired") expired(h);
-      }
-    })();
+    if (!h) return false;
+    // A later Home or End supersedes one under way, also one the browser carries out itself.
+    dropCommand();
+    if (!h.windowed || (where === "top" ? h.lo === 0 : !h.next)) return false;
+    const c: Command = { n: ++commands.current, of, where, again: false, waiting: null };
+    command.current = c;
+    void carryOut(c);
     return true;
+  };
+  /** carryOut reads the rows at the command's edge and goes there; an answer older than the rows shown meanwhile (a refresh) is read once more. */
+  const carryOut = async (c: Command): Promise<void> => {
+    const h = live.current;
+    if (command.current !== c) return;
+    // A command of a list since replaced (another query) never moves this one: it is let go of.
+    if (c.of !== key.current || !h) {
+      dropCommand();
+      return;
+    }
+    if (c.where === "top" ? h.lo === 0 : !h.next) {
+      // The rows there are held by now: the screen goes to them.
+      command.current = null;
+      window.scrollTo(0, c.where === "top" ? 0 : document.documentElement.scrollHeight);
+      return;
+    }
+    const q: PageQuery = c.where === "top" ? { limit: windowRows } : { anchor_index: h.total - 1, before: windowRows - 1, limit: windowRows };
+    const n = await readWindow("edge", h, q);
+    if (!n) return;
+    const r = await arrive("edge", h, n, null, () => ({ at: null, edge: c.where }), undefined, c.n);
+    if ((r === "older" || r === "unacceptable") && command.current === c && !c.again) {
+      c.again = true;
+      await carryOut(c);
+    }
   };
 
   /**
@@ -638,10 +747,11 @@ export function usePaged<T>(
     }
   };
 
-  /** fill loads rows above while the spacer is on screen. */
+  /** fill loads the rows a spacer on screen stands for, above or below (one dropped as stale asks again here). */
   const fill = () => {
-    const sp = spacer.current?.getBoundingClientRect();
-    if (sp && sp.bottom > 0 && sp.top < window.innerHeight && sp.height > 0) void loadPrevious();
+    const onScreen = (r: DOMRect | undefined) => !!r && r.bottom > 0 && r.top < window.innerHeight && r.height > 0;
+    if (onScreen(spacer.current?.getBoundingClientRect())) void loadPrevious();
+    if (onScreen(spacerBelow.current?.getBoundingClientRect())) void loadBelow();
   };
 
   /**
@@ -686,7 +796,13 @@ export function usePaged<T>(
     const token = origin ? ("token" in origin ? origin.token : origin.next) : null;
     if (token) void load({ page_token: token, limit: 1 }, new AbortController().signal).catch(() => {});
   };
-  useLayoutEffect(() => stopRenewal, []);
+  useLayoutEffect(
+    () => () => {
+      stopRenewal();
+      dropCommand();
+    },
+    [],
+  );
 
   const hold = (on: boolean) => {
     if (holding.current === on) return;
@@ -700,13 +816,29 @@ export function usePaged<T>(
     selOrigin.current = null;
     const p = pending.current;
     pending.current = null;
-    const h = live.current;
-    if (p && h && p.of === h.of && headAtLeast(p.head, h.head)) {
-      // What arrived meanwhile, if it still holds the row on screen; else the window where the screen is.
-      if (covers(p.rows)) show(p);
-      else reader.current?.revalidate();
+    // A Home or End that waited is carried out unless the screen moved since
+    // (a scroll, or a scroll position whose event has not run yet), checked
+    // now, before anything waits.
+    const c = command.current?.waiting ? command.current : null;
+    if (c) {
+      const w = c.waiting!;
+      w.off();
+      c.waiting = null;
+      if (w.moved || Math.abs(window.scrollY - w.at) >= 1 || c.of !== key.current) dropCommand();
     }
-    reader.current?.visible();
+    // What arrived meanwhile comes as a re-read: shown if it still holds the
+    // rows on screen (the screen it was asked for is not known: any move
+    // counts), else the window where the screen is is read. The view looks
+    // for a read due only after it, as a read begun before it is shown would
+    // be planned on the window it replaces.
+    void (async () => {
+      try {
+        if (p && (await arrive("reread", live.current, p, null, () => ({}))) === "missed") reader.current?.revalidate();
+        if (c && command.current === c) await carryOut(c);
+      } finally {
+        reader.current?.visible();
+      }
+    })();
   };
 
   const win: ListWindow = {

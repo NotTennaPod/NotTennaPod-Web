@@ -1,7 +1,8 @@
 // Converts NotTennaPod-iOS's Localizable.strings (Android AntennaPod 3.12.1's
 // English strings) into src/generated/strings.ts, so the browser's wording is
 // the app's and is never retyped. With --check, fails if the generated file is
-// out of date with the iOS source.
+// out of date with the iOS source. Either way it fails when the .strings or the
+// .stringsdict is missing, so a check never passes without reading both.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -134,16 +135,14 @@ function render(table, plural) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const check = process.argv.includes("--check");
-  if (!existsSync(source)) {
-    if (check) {
-      console.log(`strings: ${source} not found; keeping the committed table`);
-      process.exit(0);
+  for (const [file, variable] of [[source, "NTP_IOS_STRINGS"], [plurals, "NTP_IOS_PLURALS"]]) {
+    if (!existsSync(file)) {
+      console.error(`strings: ${file} not found (set ${variable})`);
+      process.exit(1);
     }
-    console.error(`strings: ${source} not found (set NTP_IOS_STRINGS)`);
-    process.exit(1);
   }
   const table = parseStrings(readFileSync(source, "utf8"));
-  const plural = existsSync(plurals) ? parseStringsdict(readFileSync(plurals, "utf8")) : {};
+  const plural = parseStringsdict(readFileSync(plurals, "utf8"));
   const out = render(table, plural);
   if (check) {
     const current = existsSync(target) ? readFileSync(target, "utf8") : "";

@@ -2,7 +2,7 @@
 // internal/queue): Android 3.12.1's queue comparators on canonical values,
 // stable over the current order, and re-keying that keeps the longest
 // increasing run of existing keys.
-import { between, compareKeys, keyOrder, type QueueKey } from "./keys.ts";
+import { between, keyOrder, type QueueKey } from "./keys.ts";
 
 export interface Item {
   episode_id: string;

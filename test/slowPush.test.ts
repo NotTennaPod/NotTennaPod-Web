@@ -8,13 +8,13 @@ import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDB } from "../src/journal/db.ts";
-import { append, entries, installation, newAuthor, updateInstallation } from "../src/journal/journal.ts";
+import { append, entries, newAuthor } from "../src/journal/journal.ts";
+import { cursor as cursorAt, lineage, registered, tabSync } from "./profile.ts";
 
 (globalThis as Record<string, unknown>).BroadcastChannel = undefined;
-const { Sync, pushDeadline } = await import("../src/app/sync.ts");
+const { pushDeadline } = await import("../src/app/sync.ts");
 
-const lineage = { log_id: "6a1f0e2c-1111-4222-8333-944455556666", epoch: 1 };
-const cursor = Buffer.from(JSON.stringify({ digest: "0".repeat(64), epoch: lineage.epoch, log_id: lineage.log_id, seq: 1 })).toString("base64url");
+const cursor = cursorAt();
 const speedup = 1000;
 const bytesPerMs = 8 * speedup; // 8 KB/s
 
@@ -64,20 +64,13 @@ async function until(check: () => boolean | Promise<boolean>, what: string, ms =
 test("a slow upload gets a multi-megabyte prefix through in smaller pushes, then a later edit", async () => {
   const account = crypto.randomUUID();
   const db = await openDB(indexedDB, "slow-push");
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = cursor;
-    r.lineage = lineage;
-  });
+  await registered(db, account, { cursor, lineage });
   const author = await newAuthor(db, account);
   // Twenty facts of about 100 KB of UTF-8 each (two bytes a character): a bulk action's prefix of 2 MB.
   for (let i = 0; i < 20; i++) await append(db, account, author.author_id, { type: "test.note", targets: [], payload: { text: "é".repeat(50_000) } });
   const journaled = await entries(db, account);
   const deadlines: number[] = [];
-  const tab = new Sync(
-    { db, account: { account_id: account, namespace: "n", username: "u", is_admin: false }, author, installation: await installation(db, account) } as never,
-    {
+  const tab = await tabSync(db, account, author, {
       pushDeadline: (bytes) => {
         deadlines.push(bytes);
         return pushDeadline(bytes) / speedup;

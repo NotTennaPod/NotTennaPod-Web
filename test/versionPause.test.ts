@@ -7,7 +7,8 @@ import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDB } from "../src/journal/db.ts";
-import { entries, installation, newAuthor, updateInstallation } from "../src/journal/journal.ts";
+import { entries, installation, newAuthor } from "../src/journal/journal.ts";
+import { cursor as cursorAt, lineage, registered, tabSync } from "./profile.ts";
 
 (globalThis as Record<string, unknown>).BroadcastChannel = undefined;
 /** FakeEventSource is the tab's event stream: a test opens it again as a reconnect does. */
@@ -24,10 +25,8 @@ class FakeEventSource extends EventTarget {
   }
 }
 Object.assign(globalThis, { EventSource: FakeEventSource, window: new EventTarget(), document: Object.assign(new EventTarget(), { visibilityState: "visible" }) });
-const { Sync } = await import("../src/app/sync.ts");
 
-const lineage = { log_id: "6a1f0e2c-1111-4222-8333-944455556666", epoch: 1 };
-const cursor = Buffer.from(JSON.stringify({ digest: "0".repeat(64), epoch: lineage.epoch, log_id: lineage.log_id, seq: 1 })).toString("base64url");
+const cursor = cursorAt();
 const note = { type: "test.note", targets: [], payload: {} };
 
 /** The server: rolled back (it refuses the browser's facts as too new) or updated, and the pushes it was sent. */
@@ -64,17 +63,12 @@ async function until(check: () => boolean | Promise<boolean>, what: string): Pro
 test("a push paused by a server too old for its facts resumes once the server is updated, with the same facts", async () => {
   const account = crypto.randomUUID();
   const db = await openDB(indexedDB, "version-pause");
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = cursor;
-    r.lineage = lineage;
-  });
+  await registered(db, account, { cursor, lineage });
   /** load is a page load of the profile: its own author and Sync. */
   const load = async () => {
     const tdb = await openDB(indexedDB, "version-pause");
     const author = await newAuthor(tdb, account);
-    return new Sync({ db: tdb, account: { account_id: account, namespace: "n", username: "u", is_admin: false }, author, installation: await installation(tdb, account) });
+    return tabSync(tdb, account, author);
   };
   const paused = async () => (await installation(db, account)).paused;
   const journaled = async () => (await entries(db, account)).map((e) => ({ install_seq: e.install_seq, op_id: e.op_id, acknowledged: !!e.receipt }));

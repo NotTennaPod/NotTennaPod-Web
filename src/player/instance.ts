@@ -11,7 +11,6 @@ import { readSetting, writeSetting } from "../ui/settings.ts";
 import { Player, type Channel, type Message, type PlayerState } from "./engine.ts";
 import { AudioMedia, directFailures, mediaSession, type Descriptor, type MediaStatus, type Sources } from "./media.ts";
 import { ApiError, get, post } from "../api/http.ts";
-import { exportPending, listeningFrontier } from "./store.ts";
 import { uuid } from "../util/random.ts";
 
 const players = new WeakMap<Sync, Player>();
@@ -83,7 +82,6 @@ const labels: Record<string, StringKey> = {
   playback: "playback_error_generic",
 };
 
-/** sources are the relay's calls (PROTOCOL §13). */
 /** mediaTypes is the server's media types, asked once a page load (a failure is asked again). */
 let mediaTypes: Promise<{ capabilities: string[]; profiles?: { name: string; mime: string }[] }> | null = null;
 function types() {
@@ -94,6 +92,7 @@ function types() {
   return mediaTypes;
 }
 
+/** sources are the relay's calls (PROTOCOL §13). */
 const sources: Sources = {
   capabilities: async () => (await types()).capabilities,
   profiles: async () => (await types()).profiles ?? [],
@@ -156,12 +155,12 @@ export function startPlayer(sync: Sync): Player {
     reads: { episode: (id) => reads.episode(id), queue: async () => (await sync.pushed(), wholeQueue()), summary: () => reads.summary() },
     channel: channel(sync.account),
     appended: (n) => sync.journaled(n),
+    prepared: (body) => sync.take(body),
     notify: (text) => sync.notify(text),
     needsRelay: w("needs_relay"),
     unreachable: w("server_unreachable"),
     lastInQueue: w("no_following_in_queue"),
     storageFailed: w("storage_failed"),
-    relay: true, // every episode with media plays: directly, relayed or converted, as the server decides
   });
   players.set(sync, player);
   const session = mediaSession({
@@ -283,12 +282,11 @@ export function playerOf(sync: Sync): Player | undefined {
  * the listening facts a history removal, history clear or statistics reset
  * must depend on (PROTOCOL §12). Call it before fetching the frontier.
  */
-export async function exportBeforeCut(sync: Sync): Promise<string[]> {
+export function exportBeforeCut(sync: Sync): Promise<string[]> {
+  // The screens that cut run under the Sync context, which App provides after startPlayer.
   const player = players.get(sync);
-  if (player) return player.beforeCut();
-  const made = await exportPending(sync.session.db, sync.account, sync.session.author.author_id, Date.now());
-  if (made.length) sync.journaled(made.length);
-  return [...new Set([...made, ...(await listeningFrontier(sync.session.db, sync.account))])];
+  if (!player) throw new Error("player: none started for this sync");
+  return player.beforeCut();
 }
 
 /** usePlayer follows the tab's player state. */

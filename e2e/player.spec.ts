@@ -616,12 +616,14 @@ test("playback continues in a background tab, with checkpoints while it plays", 
   });
   const start = await listening(other, 1);
   const a0 = (await audio(page2)).t;
-  // A checkpoint is exported at most once a minute while playing: wait for one to land.
+  // A checkpoint is exported every 15 s while playing: wait for more than 30 s of background progress to land.
   await expect.poll(async () => (await listening(other, 1)).position, { timeout: 120_000, intervals: [2_000] }).toBeGreaterThan(start.position + 30_000);
+  const s = await listening(other, 1);
   const now = await audio(page2);
   expect(now.paused).toBe(false);
-  expect(now.t - a0).toBeGreaterThan(60_000);
-  const s = await listening(other, 1);
+  // The server's position is where the hidden tab played to: never ahead of its audio, which went on from a0.
+  expect(now.t, "it played on in the background").toBeGreaterThanOrEqual(s.position);
+  expect(s.position).toBeGreaterThan(a0);
   expect(s.played - start.played).toBeGreaterThan(30_000);
   await expect(bar(other)).toContainText("Playing in another tab");
   await bar(page2).getByRole("button", { name: "Pause" }).click();

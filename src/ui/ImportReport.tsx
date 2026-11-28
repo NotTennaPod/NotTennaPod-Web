@@ -17,7 +17,7 @@ export interface ImportResult {
   skipped: Entry[] | null;
   ambiguous: Entry[] | null;
   merged: Entry[] | null;
-  not_carried?: NotCarried; // an older server's report has none
+  not_carried?: NotCarried; // an OPML import's report has none, nor an Android result recorded before it was reported
 }
 
 export interface ImportStatus {

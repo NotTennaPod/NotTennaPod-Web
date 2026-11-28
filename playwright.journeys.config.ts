@@ -10,7 +10,10 @@ export default defineConfig({
   fullyParallel: false,
   workers: 3,
   reporter: [["list"]],
-  use: { trace: "retain-on-failure" },
+  // A failing test keeps its trace: the action log, DOM and ARIA snapshots,
+  // network and console, without screen images. Recording those (a screencast
+  // of every test) saturates WebKit's main thread, and every action waits behind it.
+  use: { trace: { mode: "retain-on-failure", screenshots: false, snapshots: { dom: true, aria: true, screen: false } } },
   outputDir: ".work/journeys-results",
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"] } },

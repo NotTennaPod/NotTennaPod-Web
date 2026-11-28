@@ -8,7 +8,6 @@ export const web = {
   waiting_for_restore: "Waiting for your other devices to restore this account's history",
   pushes_paused_version: "This server needs a newer NotTennaPod in the browser. Reload the page to update it.",
   lineage_unknown: "This server does not know this browser's history. Sign out and sign in again.",
-  pending_changes: "Saving changes…",
   too_large_change: "Too many episodes for one change. Select fewer and try again.",
   changes_too_large: "A change made in this browser is too large for the server, so this browser's changes cannot be sent. They are kept in this browser.",
   setup_title: "Set up NotTennaPod",
@@ -103,7 +102,6 @@ export const web = {
   import_keep: "Keep the upload",
   import_cancelled: "The upload was cancelled.",
   import_other: "This account already has an import of %1$@. Only one library can be imported into an account; nothing was changed.",
-  import_legacy_cancel: "This server can't cancel an upload. Choose the same file to continue it.",
   import_gone: "This import no longer exists.",
   // Recovery after a server restore.
   recovery_pending: "This browser keeps %1$@ changes the restored server has not seen. They are sent once the server can take them.",
@@ -159,10 +157,10 @@ export const web = {
   server_never: "never",
   server_warnings: "Warnings",
   server_instructions: "Instructions",
-  server_howto_service: "Run the server at login and after a crash: nottennapod-server service install --data-dir \"%1$@\". Update it with nottennapod-server service update <new binary>.",
-  server_howto_backups: "Backups hold listening data and feed addresses that may carry passwords; they are not encrypted. Keep them on an encrypted or private disk. To keep copies off this computer, choose a backup folder another program copies elsewhere (--backup-dir, for example in iCloud Drive). Never sync the data folder itself: it holds the raw keys.",
-  server_howto_tailscale: "To reach the server from your phone and other computers: tailscale serve --bg http://127.0.0.1:8080, then start the server with --public-url https://<this computer>.<tailnet>.ts.net.",
-  server_howto_restore: "To restore a backup: nottennapod-server service stop; nottennapod-server restore --data-dir \"%1$@\" --from <backup file> --keys <recovery key file>; nottennapod-server service start.",
+  server_howto_update: "To update the server, take a backup with Back up now, then start the new image (docker compose up -d). An older image cannot open a database a newer one has updated.",
+  server_howto_backups: "Backups hold listening data and feed addresses that may carry passwords; they are not encrypted. Keep them on an encrypted or private disk. To keep copies off this computer, copy /config/backups and /config/export elsewhere, or set BACKUP_DIR to another volume. Never copy /config/data while the server runs: it holds the raw keys.",
+  server_howto_tailscale: "To reach the server from your phone and other computers: sudo tailscale serve --bg http://127.0.0.1:8080 on the host, and PUBLIC_URL=https://<this computer>.<tailnet>.ts.net in the container's settings.",
+  server_howto_restore: "To restore a backup: docker exec -it nottennapod nottennapod-server restore --from /config/backups/daily/<backup file> --keys /config/export/<recovery key file>. The server stops for the restore and starts again.",
 } as const;
 
 export type WebKey = keyof typeof web;

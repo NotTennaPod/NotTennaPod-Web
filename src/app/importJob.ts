@@ -124,7 +124,6 @@ async function perform(j: Job, cmd: m.Command): Promise<m.Outcome<unknown>> {
   const signal = j.abort.signal;
   const im = m.imOf(j.state);
   const id = im ? enc(im.import_id) : "";
-  const legacy = "legacy" in j.state && j.state.legacy;
   try {
     switch (cmd.c) {
       case "reserve": {
@@ -140,10 +139,7 @@ async function perform(j: Job, cmd: m.Command): Promise<m.Outcome<unknown>> {
       case "report":
         return m.outcome(m.parseImport(await requestStrict("GET", `/v1/import/${id}`, undefined, signal)));
       case "received":
-        return m.outcome(m.parseProgress(await requestStrict("GET", `/v1/import/${id}/progress`, undefined, signal)));
       case "progress":
-        // An old server has no progress route: its import's own answer is polled.
-        if (legacy) return m.outcome(m.parseImport(await requestStrict("GET", `/v1/import/${id}`, undefined, signal)));
         return m.outcome(m.parseProgress(await requestStrict("GET", `/v1/import/${id}/progress`, undefined, signal)));
       case "put":
         // A 200 means the chunk is stored, whatever its body; without one it is sent again (idempotent).
@@ -238,7 +234,7 @@ export function choose(file: File, kind: "opml" | "android_db"): void {
     publish({ ...view, notice: refusal });
     return;
   }
-  const resume = before.k === "interrupted" ? { im: before.im, legacy: before.legacy } : undefined;
+  const resume = before.k === "interrupted" ? { im: before.im } : undefined;
   const j = job ?? newJob();
   job = j;
   attached = true;
@@ -261,7 +257,7 @@ export function choose(file: File, kind: "opml" | "android_db"): void {
       j.fingerprint = [...hash.digest()].map((x) => x.toString(16).padStart(2, "0")).join("");
     } catch (e) {
       if (!live(j, run)) return stale(j, run);
-      const back: m.JobState = resume ? { k: "interrupted", im: resume.im, legacy: resume.legacy } : { k: "idle" };
+      const back: m.JobState = resume ? { k: "interrupted", im: resume.im } : { k: "idle" };
       return apply(j, { state: back, notice: { n: "error", message: e instanceof Error ? e.message : String(e) } });
     }
     const step = m.hashed(j.state as m.JobState & { k: "hashing" }, j.fingerprint);

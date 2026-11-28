@@ -6,13 +6,12 @@ import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDB } from "../src/journal/db.ts";
-import { entries, installation, newAuthor, updateInstallation } from "../src/journal/journal.ts";
+import { entries, newAuthor } from "../src/journal/journal.ts";
+import { cursor as cursorAt, lineage, registered, tabSync } from "./profile.ts";
 
 (globalThis as Record<string, unknown>).BroadcastChannel = undefined;
-const { Sync } = await import("../src/app/sync.ts");
 
-const lineage = { log_id: "6a1f0e2c-1111-4222-8333-944455556666", epoch: 1 };
-const cursor = Buffer.from(JSON.stringify({ digest: "0".repeat(64), epoch: lineage.epoch, log_id: lineage.log_id, seq: 1 })).toString("base64url");
+const cursor = cursorAt();
 const note = { type: "test.note", targets: [], payload: {} };
 
 /** The server: the facts it consumed (once each, by op ID), and the pushes sent; `stall` makes the next push's answer never come back. */
@@ -59,16 +58,9 @@ async function until(check: () => boolean | Promise<boolean>, what: string, ms =
 test("a push that is never answered is cancelled at its deadline and sent again with the same facts and slots; later changes go out", async () => {
   const account = crypto.randomUUID();
   const db = await openDB(indexedDB, "stalled-push");
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = cursor;
-    r.lineage = lineage;
-  });
+  await registered(db, account, { cursor, lineage });
   const author = await newAuthor(db, account);
-  const tab = new Sync(
-    { db, account: { account_id: account, namespace: "n", username: "u", is_admin: false }, author, installation: await installation(db, account) } as never,
-    { pushDeadline: () => 100 },
+  const tab = await tabSync(db, account, author, { pushDeadline: () => 100 },
   );
   const journaled = async () => (await entries(db, account)).map((e) => ({ install_seq: e.install_seq, op_id: e.op_id, acknowledged: !!e.receipt }));
 

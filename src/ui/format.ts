@@ -21,12 +21,6 @@ function pad(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
-/** durationLocalized is Converter.getDurationStringLocalized: "3 hours 5 minutes" style, for statistics. */
-export function hoursMinutes(ms: number): { h: number; m: number } {
-  const minutes = Math.floor(ms / 60000);
-  return { h: Math.floor(minutes / 60), m: minutes % 60 };
-}
-
 /** bytes is a size as the server page and the import show it: KB, MB or GB. */
 export function bytes(n: number): string {
   if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(1)} GB`;

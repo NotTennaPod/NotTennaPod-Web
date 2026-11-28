@@ -34,6 +34,10 @@ npm run layout
 npm run acceptance   # the web actor's own test
 ```
 
+A change runs the tests relevant to it: `npm run check` and the suites its change selects, in all three browsers. The wider runs are made only when asked: SHORT (`npm run short`, the fundamentals in at most 10 minutes), and MEDIUM and FULL (`npm run full`, every suite; before a release, on the release candidate). The [README](README.md#which-tests-run) gives the selections.
+
+A test checks behaviour a person relies on (what they see and do, the journal, the protocol and the server's answers), never comments, formatting, source text, private names or internal call order. When a test fails because it checks the wrong thing, narrow it to its real obligation or remove it; never change the app to satisfy it.
+
 ## Before every push
 
 Work happens on branches. Before pushing, make sure everything wanted is merged into `main`. Push only `main`: never another branch, `--all`, `--mirror` or tags.

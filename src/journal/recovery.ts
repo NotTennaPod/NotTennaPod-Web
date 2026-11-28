@@ -9,7 +9,7 @@
 import { ApiError } from "../api/http.ts";
 import { req, tx, type EntryRow, type InstallationRow, type Receipt, type Secret } from "./db.ts";
 import { awaitingOutcome, keptForOutcome, updateInstallation } from "./journal.ts";
-import { base64url, canonical, contentHash, utf8 } from "./jcs.ts";
+import { base64url, canonical, contentHash, jsonBytes, utf8 } from "./jcs.ts";
 import { defaultBounds, type Bounds } from "./pusher.ts";
 import { uuid } from "../util/random.ts";
 
@@ -270,9 +270,6 @@ async function finished(db: IDBDatabase, account: string, attempt: { id: string;
   });
   return done;
 }
-
-/** jsonBytes is a value's size as a request carries it (JSON.stringify, UTF-8). */
-const jsonBytes = (v: unknown) => utf8(JSON.stringify(v)).length;
 
 /** envelopeBytes is the allowance batching makes for a request's own members (its recovery ID, brackets): an estimate, never a verdict. */
 const envelopeBytes = 512;

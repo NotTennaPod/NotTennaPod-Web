@@ -127,14 +127,40 @@ const titleAt = (i: number) => `Long Show episode ${count - 1 - i}`;
  * loadRows scrolls the podcast's list down until n rows are loaded. The list
  * holds at most 400 of them: past that, the rows furthest above give way to
  * the spacer.
+ *
+ * The app may revalidate meanwhile (its event stream reconnected, which
+ * Firefox's can on a loaded machine): the list then reads a window around the
+ * screen, by design, and holds fewer rows. Only then does it start over; a
+ * failure with no such read fails at once.
  */
 async function loadRows(p: Page, n: number): Promise<void> {
-  await p.goto(`${server.base}/podcast/${podcastId}`);
-  await expect(p.locator("li.episode")).toHaveCount(100, { timeout: 30_000 });
-  for (let k = 200; k <= n; k += 100) {
-    await p.locator(".load-more").last().scrollIntoViewIfNeeded();
-    await expect(p.locator("li.episode").last().locator(".episode-title")).toHaveText(titleAt(k - 1), { timeout: 30_000 });
-    expect(await p.locator("li.episode").count()).toBe(Math.min(k, 400));
+  // A read of the list after its first page, other than a page after it.
+  const reread = (urls: string[]) => {
+    const q = urls.map((u) => new URL(u).searchParams);
+    const first = q.findIndex((s) => s.get("limit") === "100" && !s.has("page_token") && !s.has("anchor") && !s.has("anchor_index"));
+    return first < 0 ? undefined : urls.slice(first + 1).find((_, i) => !q[first + 1 + i]!.has("page_token"));
+  };
+  for (let attempt = 1; ; attempt++) {
+    const reads = listReads(p);
+    try {
+      await p.goto(`${server.base}/podcast/${podcastId}`);
+      await expect(p.locator("li.episode")).toHaveCount(100, { timeout: 30_000 });
+      for (let k = 200; k <= n; k += 100) {
+        await p.locator(".load-more").last().scrollIntoViewIfNeeded();
+        await expect(p.locator("li.episode").last().locator(".episode-title")).toHaveText(titleAt(k - 1), { timeout: 30_000 });
+        expect(await p.locator("li.episode").count()).toBe(Math.min(k, 400));
+      }
+      const again = reread(reads.urls);
+      if (!again) return;
+      if (attempt === 3) throw new Error(`the list was read again during every attempt: ${again}`);
+      test.info().annotations.push({ type: "loadRows", description: `read again (${again}): starting over` });
+    } catch (e) {
+      const again = reread(reads.urls);
+      if (!again || attempt === 3) throw e;
+      test.info().annotations.push({ type: "loadRows", description: `read again (${again}): starting over` });
+    } finally {
+      reads.off();
+    }
   }
 }
 
@@ -387,3 +413,211 @@ test("bulk expired: Mark played on the whole list stops with the server's messag
   expect(await page.evaluate(async (id) => (await (await fetch(`/v1/read/podcasts/${id}/episodes?filter=played`)).json()).total, podcastId)).toBe(0);
   reads.off();
 });
+
+// One arrival rule for every read that brings a window: a jump, Home and End,
+// and rows above during a selection, against the real server.
+
+/** windowAt reads the list again around row i (a focus): the rows held become a window, with spacers above and below. */
+async function windowAt(p: Page, i: number): Promise<string> {
+  await loadRows(p, 1000);
+  const id = await idAt(p, i);
+  await center(p, id);
+  await p.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(p.locator(".list-spacer-below")).toBeAttached({ timeout: 15_000 });
+  await expect.poll(() => p.locator("li.episode").count()).toBeLessThanOrEqual(200);
+  await p.waitForLoadState("networkidle");
+  return id;
+}
+
+/** select starts a selection on a row on screen (Multi select in its menu). */
+async function select(p: Page, id: string): Promise<void> {
+  await p.locator(`li[data-id="${id}"]`).click({ button: "right" });
+  await p.getByRole("menuitem", { name: "Multi select", exact: true }).click();
+  await expect(p.locator(".toolbar.action-mode")).toBeVisible();
+}
+
+/** indexOnScreen is the index of the first row on screen (rows are newest first), or -1 when none is. */
+const indexOnScreen = (p: Page) =>
+  p.evaluate((count) => {
+    const li = [...document.querySelectorAll("li.episode")].find((x) => x.getBoundingClientRect().bottom > 0 && x.getBoundingClientRect().top < innerHeight);
+    const t = li?.querySelector(".episode-title")?.textContent;
+    return t ? count - 1 - Number(t.replace("Long Show episode ", "")) : -1;
+  }, count);
+
+/** dragBelowTo moves the screen into the spacer below the window, to about row `to`, as the scrollbar would. */
+async function dragBelowTo(p: Page, to: number): Promise<void> {
+  await p.evaluate(({ to, count }) => {
+    const below = document.querySelector(".list-spacer-below")!.getBoundingClientRect();
+    const rows = [...document.querySelectorAll("li.episode")];
+    const last = rows[rows.length - 1]!.querySelector(".episode-title")!.textContent!;
+    const hi = count - Number(last.replace("Long Show episode ", ""));
+    window.scrollTo(0, scrollY + below.top + (below.height / (count - hi)) * (to - hi));
+  }, { to, count });
+}
+
+test("a jump far down whose read a re-read overtakes shows the rows there without another scroll", async () => {
+  await windowAt(page, 950);
+  const isJump = (u: URL) => u.pathname.endsWith("/episodes") && u.searchParams.has("anchor_index") && !u.searchParams.has("anchor");
+  const isReread = (u: URL) => u.pathname.endsWith("/episodes") && u.searchParams.has("anchor");
+  const jumps: (() => Promise<void>)[] = [];
+  const rereads: (() => Promise<void>)[] = [];
+  let holding = true;
+  await page.route(isJump, (r) => void (holding && !jumps.length ? jumps.push(() => r.continue()) : r.continue()));
+  await page.route(isReread, (r) => void (holding ? rereads.push(() => r.continue()) : r.continue()));
+  const reads = listReads(page);
+  try {
+    await dragBelowTo(page, 3000);
+    await expect.poll(() => jumps.length).toBe(1);
+    await phoneFavorite(await idAt(page, 960));
+    await expect.poll(() => rereads.length, { timeout: 15_000 }).toBe(1);
+    holding = false;
+    await rereads.shift()!();
+    await expect.poll(async () => (await indexOnScreen(page)) === -1 && (await page.locator("li.episode").count()) <= 200).toBe(true);
+    await jumps.shift()!();
+    // The jump's answer is dropped (another window came meanwhile); the spacer on screen asks again.
+    await expect.poll(() => indexOnScreen(page), { timeout: 15_000 }).toBeGreaterThan(2900);
+    await page.waitForLoadState("networkidle");
+    expect(Math.abs((await indexOnScreen(page)) - 3000), "the rows at that place").toBeLessThanOrEqual(5);
+    expect(reads.urls.filter((u) => isJump(new URL(u))).length, reads.urls.join("\n")).toBe(2);
+    expect(reads.urls.filter((u) => new URL(u).searchParams.has("page_token")), "no page read by itself").toEqual([]);
+  } finally {
+    holding = false;
+    for (const go of [...jumps.splice(0), ...rereads.splice(0)]) await go();
+    await page.unroute(isJump);
+    await page.unroute(isReread);
+    reads.off();
+  }
+});
+
+test("End then Home, End's read held at the network: the list ends at the top", async () => {
+  await windowAt(page, 950);
+  const isEnd = (u: URL) => u.pathname.endsWith("/episodes") && u.searchParams.get("anchor_index") === String(count - 1);
+  const held: (() => Promise<void>)[] = [];
+  await page.route(isEnd, (r) => void held.push(() => r.continue()));
+  try {
+    await page.keyboard.press("End");
+    await expect.poll(() => held.length).toBe(1);
+    await page.keyboard.press("Home");
+    await expect(page.locator("li.episode").first().locator(".episode-title")).toHaveText(titleAt(0), { timeout: 15_000 });
+    await expect(page.locator("li.episode").first()).toBeInViewport();
+    await held.shift()!();
+    await page.waitForLoadState("networkidle");
+    await expect(page.locator("li.episode").first()).toBeInViewport();
+    await expect(page.locator(".episode-title", { hasText: /^Long Show episode 0$/ })).toHaveCount(0);
+  } finally {
+    for (const go of held.splice(0)) await go();
+    await page.unroute(isEnd);
+  }
+});
+
+for (const start of ["top", "end"] as const) {
+  test(`${start === "top" ? "End pending, then Home at the top" : "Home pending, then End at the end"}, its rows held (the browser's own key): the list stays ${start === "top" ? "at the top" : "at the end"}`, async () => {
+    const lists = (u: URL) => u.pathname.endsWith("/episodes");
+    const isEnd = (u: URL) => lists(u) && u.searchParams.get("anchor_index") === String(count - 1);
+    const isTop = (u: URL) => lists(u) && u.searchParams.get("limit") === "200" && !u.searchParams.has("anchor") && !u.searchParams.has("anchor_index") && !u.searchParams.has("page_token");
+    const last = page.locator(".episode-title", { hasText: /^Long Show episode 0$/ });
+    const first = page.locator(".episode-title", { hasText: new RegExp(`^${titleAt(0)}$`) });
+    if (start === "top") {
+      // The first rows read again: a window at the top, with a spacer below.
+      await page.goto(`${server.base}/podcast/${podcastId}`);
+      await expect(page.locator("li.episode")).toHaveCount(100, { timeout: 30_000 });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await expect(page.locator(".list-spacer-below")).toBeAttached({ timeout: 15_000 });
+    } else {
+      await windowAt(page, 950);
+      await page.keyboard.press("End");
+      await expect(last).toBeInViewport({ timeout: 20_000 });
+    }
+    await page.waitForLoadState("networkidle");
+    const held: (() => Promise<void>)[] = [];
+    const pending = start === "top" ? isEnd : isTop;
+    await page.route(pending, (r) => void held.push(() => r.continue()));
+    try {
+      await page.keyboard.press(start === "top" ? "End" : "Home");
+      await expect.poll(() => held.length).toBe(1);
+      await page.keyboard.press(start === "top" ? "Home" : "End");
+      await held.shift()!();
+      await page.waitForLoadState("networkidle");
+      if (start === "top") {
+        await expect(first).toBeInViewport();
+        await expect(last).toHaveCount(0);
+      } else {
+        await expect(last).toBeInViewport();
+        await expect(first).toHaveCount(0);
+      }
+    } finally {
+      for (const go of held.splice(0)) await go();
+      await page.unroute(pending);
+    }
+  });
+}
+
+for (const slow of [false, true]) {
+  test(`${slow ? "with each list answer 300 ms late, " : ""}rows far above during a selection, nothing changed, come in one read; End during a selection after the phone's change goes to the end once the selection ends`, async () => {
+    // The late twin runs in FULL (`npm run full` sets NTP_FULL); the answers that come after the selection ends are
+    // forced, per change, in test/listWindow.test.ts.
+    test.skip(slow && !process.env.NTP_FULL, "FULL only (NTP_FULL=1)");
+    const lists = (u: URL) => u.pathname.endsWith("/episodes");
+    if (slow) await page.route(lists, (r) => void setTimeout(() => void r.continue().catch(() => {}), 300));
+    try {
+      const id = await windowAt(page, 950);
+      await select(page, id);
+      const reads = listReads(page);
+      // Up into the spacer above, to about row 300: one read of the server's window, the selection's view.
+      await page.evaluate(() => {
+        const spacer = document.querySelector(".list-spacer")!.getBoundingClientRect();
+        const first = document.querySelector("li.episode .episode-title")!.textContent!;
+        const lo = 4999 - Number(first.replace("Long Show episode ", ""));
+        window.scrollTo(0, scrollY + spacer.top + (spacer.height / lo) * 300 + 1);
+      });
+      // Rows on screen there (-1: none yet; the network may be slow).
+      await expect.poll(async () => Math.abs((await indexOnScreen(page)) - 300), { timeout: 15_000, message: "the rows at that place" }).toBeLessThanOrEqual(3);
+      expect(reads.urls.length, reads.urls.join("\n")).toBe(1);
+      expect(new URL(reads.urls[0]!).searchParams.get("anchor_index"), "the server's window at the screen's index").toBe("300");
+      await expect(page.locator(".toolbar.action-mode")).toBeVisible();
+      // The phone changes an episode; End during the selection waits, then goes to the end when it ends.
+      await phoneFavorite(await idAt(page, 310));
+      reads.urls.length = 0;
+      const at = await indexOnScreen(page);
+      // End's answer is in before the selection ends (a slow network's answer would otherwise come after it).
+      const answered = page.waitForResponse((r) => new URL(r.url()).searchParams.get("anchor_index") === String(count - 1), { timeout: 15_000 });
+      await page.keyboard.press("End");
+      await answered;
+      await page.waitForLoadState("networkidle");
+      expect(reads.urls.filter((u) => new URL(u).searchParams.get("anchor_index") === String(count - 1)).length).toBe(1);
+      expect(await indexOnScreen(page), "the list holds still during the selection").toBe(at);
+      await page.keyboard.press("Escape");
+      await expect(page.locator(".toolbar.action-mode")).toHaveCount(0);
+      await expect(page.locator(".episode-title", { hasText: /^Long Show episode 0$/ })).toBeInViewport({ timeout: 20_000 });
+      expect(reads.urls.filter((u) => new URL(u).searchParams.get("anchor_index") === String(count - 1)).length, "one read during the selection, one after").toBe(2);
+      reads.off();
+    } finally {
+      if (slow) await page.unroute(lists);
+    }
+  });
+}
+
+for (const after of ["stays", "scrolls on"] as const) {
+  test(`End on a blank spacer below during a selection after the phone's change, and the person ${after}: ${after === "stays" ? "the list goes to the end when the selection ends" : "the list stays where the person is"}`, async () => {
+    const id = await windowAt(page, 950);
+    await select(page, id);
+    await phoneFavorite(await idAt(page, 960));
+    await dragBelowTo(page, 3000);
+    await page.waitForLoadState("networkidle");
+    expect(await indexOnScreen(page), "blank rows: those there wait for the selection (a stated limitation)").toBe(-1);
+    await page.keyboard.press("End");
+    await page.waitForLoadState("networkidle");
+    if (after === "scrolls on") {
+      await page.evaluate(() => window.scrollBy(0, 30_000));
+      await page.waitForLoadState("networkidle");
+    }
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".toolbar.action-mode")).toHaveCount(0);
+    if (after === "stays") await expect(page.locator(".episode-title", { hasText: /^Long Show episode 0$/ })).toBeInViewport({ timeout: 20_000 });
+    else {
+      await expect.poll(() => indexOnScreen(page), { timeout: 15_000 }).toBeGreaterThan(3000);
+      await page.waitForLoadState("networkidle");
+      expect(await indexOnScreen(page), "not the end").toBeLessThan(count - 20);
+    }
+  });
+}

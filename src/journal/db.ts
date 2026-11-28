@@ -3,7 +3,7 @@
 // inside one are never handed out twice.
 
 export const DB_NAME = "nottennapod";
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 
 /** Installation is the profile's transport for one account. */
 export interface InstallationRow {
@@ -122,6 +122,13 @@ export function openDB(factory: IDBFactory = indexedDB, name = DB_NAME): Promise
       if (e.oldVersion < 3) {
         // The player's sessions by episode: deciding on one episode reads its sessions only, built from those already saved.
         req.transaction!.objectStore("sessions").createIndex("episode", ["account_id", "episode.episode_id"]);
+      }
+      if (e.oldVersion < 4) {
+        // A push reads only the front of what is unsent and counts the rest by key (journal.unsent):
+        // the journal's entries by installation and slot, and (only theirs) those with a receipt.
+        const journal = req.transaction!.objectStore("journal");
+        journal.createIndex("slot", ["account_id", "install_id", "install_seq"]);
+        journal.createIndex("receipted", ["account_id", "install_id", "install_seq", "receipt.op_id"]);
       }
     };
     req.onsuccess = () => {

@@ -5,7 +5,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "e2e",
-  testMatch: /(player(-races|-start|-chapters|-close)?|feed)\.spec\.ts$/,
+  testMatch: /(player(-races|-start|-chapters|-close|-close-visible)?|feed)\.spec\.ts$/,
   globalSetup: "./e2e/support/build.ts",
   timeout: 0, // no time limit on a test; each wait has its own
   expect: { timeout: 15_000 },
@@ -13,7 +13,10 @@ export default defineConfig({
   workers: 1,
   forbidOnly: true,
   reporter: [["list"]],
-  use: { trace: "retain-on-failure", ignoreHTTPSErrors: true },
+  // A failing test keeps its trace: the action log, DOM and ARIA snapshots,
+  // network and console, without screen images. Recording those (a screencast
+  // of every test) saturates WebKit's main thread, and every action waits behind it.
+  use: { trace: { mode: "retain-on-failure", screenshots: false, snapshots: { dom: true, aria: true, screen: false } }, ignoreHTTPSErrors: true },
   outputDir: ".work/player-results",
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"] } },

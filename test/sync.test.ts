@@ -7,10 +7,11 @@ import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDB, type Receipt } from "../src/journal/db.ts";
-import { entries, installation, newAuthor, retire, updateInstallation } from "../src/journal/journal.ts";
+import { entries, installation, newAuthor, retire } from "../src/journal/journal.ts";
 import { pushAll, type PushResponse } from "../src/journal/pusher.ts";
 import { retainedEntries, takeSuccessor } from "../src/journal/successor.ts";
 import { FakeServer } from "./fakeServer.ts";
+import { cursor as cursorAt, registered, tabSync } from "./profile.ts";
 
 /** FakeChannel is BroadcastChannel between the tabs of one test: a message reaches every other channel of its name. */
 class FakeChannel extends EventTarget {
@@ -33,7 +34,7 @@ const { Sync } = await import("../src/app/sync.ts");
 
 const head = { log_id: "6a1f0e2c-1111-4222-8333-944455556666", epoch: 1, seq: 1 };
 // A contract cursor: the canonical JSON of {digest, epoch, log_id, seq}, in that order.
-const cursor = Buffer.from(JSON.stringify({ digest: "0".repeat(64), epoch: head.epoch, log_id: head.log_id, seq: head.seq })).toString("base64url");
+const cursor = cursorAt(head.seq, head);
 const refusal = { outcome: "not_applied", reason: "generation_closed" } as const;
 
 /** answer is the server's reply to a push: every operation refused with generation_closed. */
@@ -103,16 +104,11 @@ async function profile() {
   const name = `sync-${++n}`;
   const account = crypto.randomUUID();
   const db = await openDB(indexedDB, name);
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = cursor;
-    r.lineage = { log_id: head.log_id, epoch: head.epoch };
-  });
+  await registered(db, account, { cursor, lineage: { log_id: head.log_id, epoch: head.epoch } });
   const tab = async () => {
     const tdb = await openDB(indexedDB, name);
     const author = await newAuthor(tdb, account);
-    const s = new Sync({ db: tdb, account: { account_id: account, namespace: "n", username: "u", is_admin: false }, author, installation: await installation(tdb, account) });
+    const s = await tabSync(tdb, account, author);
     tabs.push(s);
     return s;
   };

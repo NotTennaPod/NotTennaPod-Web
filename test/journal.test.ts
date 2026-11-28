@@ -1,21 +1,18 @@
 import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openDB, type Fact } from "../src/journal/db.ts";
+import { openDB, req, tx, type EntryRow, type Fact } from "../src/journal/db.ts";
 import { acknowledge, append, entries, installation, newAuthor, outcomeKeepMs, outcomeShown, retire, unacknowledged, updateInstallation } from "../src/journal/journal.ts";
-import { pushAll, pushOnce, type PushResponse, type PushResult } from "../src/journal/pusher.ts";
+import { defaultBounds, pushAll, pushOnce, type PushResponse, type PushResult } from "../src/journal/pusher.ts";
 import { canonical } from "../src/journal/jcs.ts";
 import { takeSuccessor } from "../src/journal/successor.ts";
+import { cursor as cursorAt, registered } from "./profile.ts";
 
 let n = 0;
 async function fresh() {
   const db = await openDB(indexedDB, `test-${++n}`);
   const account = crypto.randomUUID();
-  await installation(db, account);
-  await updateInstallation(db, account, (r) => {
-    r.registered = true;
-    r.cursor = cursor(1);
-  });
+  await registered(db, account, { cursor: cursor(1) });
   return { db, account };
 }
 
@@ -23,10 +20,7 @@ async function fresh() {
 const LOG1 = "6a1f0e2c-1111-4222-8333-944455556666";
 const LOG2 = "6a1f0e2c-2222-4222-8333-944455556666";
 
-function cursor(seq: number, log = LOG1, epoch = 1): string {
-  const json = JSON.stringify({ digest: "0".repeat(64), epoch, log_id: log, seq });
-  return Buffer.from(json).toString("base64url");
-}
+const cursor = (seq: number, log = LOG1, epoch = 1) => cursorAt(seq, { log_id: log, epoch });
 
 const note = (text: string) => ({ type: "test.note", targets: [], payload: { text } });
 
@@ -262,4 +256,166 @@ test("a refusal its tab awaits outlasts retirement until shown, or for a day; ot
   await outcomeShown(db, account, again.op_id);
   await retire(db, account, head, t0 + 1000);
   assert.deepEqual(await entries(db, account), []);
+});
+
+// ---- what a push reads: the installation's unreceipted entries above its acknowledged prefix, in slot order
+
+/** recorder answers nothing (a push the server has not taken yet), and records each request's slots. */
+function recorder() {
+  const slots: number[][] = [];
+  const send = async (body: Record<string, unknown>): Promise<PushResponse> => {
+    slots.push((body.operations as { install_seq: number }[]).map((o) => o.install_seq));
+    return { head: cursor(1), install_watermark: 0, results: [] };
+  };
+  return { send, slots };
+}
+
+/** accepter takes every operation sent, as a server that already holds the slots between them does. */
+function accepter() {
+  const slots: number[][] = [];
+  let seq = 10;
+  const send = async (body: Record<string, unknown>): Promise<PushResponse> => {
+    const ops = body.operations as { install_seq: number; fact: Fact }[];
+    slots.push(ops.map((o) => o.install_seq));
+    const results = ops.map((o) => ({ install_seq: o.install_seq, status: "accepted", receipt: receiptOf(o.fact, ++seq) }));
+    return { head: cursor(seq), install_watermark: Math.max(0, ...ops.map((o) => o.install_seq)), results };
+  };
+  return { send, slots };
+}
+
+/** receipted acknowledges some slots out of order, as a push whose earlier slot waits for a dependency leaves them. */
+async function receipted(db: IDBDatabase, account: string, journal: EntryRow[], slots: number[]): Promise<void> {
+  await acknowledge(db, account, slots.map((n) => ({ install_seq: n, receipt: receiptOf(journal[n - 1]!.fact, 5 + n) })), { log_id: LOG1, epoch: 1 });
+}
+
+test("a receipted slot above an unacknowledged one is skipped, not ended on: the push sends the unreceipted slots on both sides of it, and counts only them", async () => {
+  const { db, account } = await fresh();
+  const a = await newAuthor(db, account);
+  const journal: EntryRow[] = [];
+  for (let i = 1; i <= 4; i++) journal.push(await append(db, account, a.author_id, note(`n${i}`)));
+  await receipted(db, account, journal, [2]);
+  assert.equal((await installation(db, account)).acked_install_seq, 0, "slot 1 is unacknowledged");
+  const r = recorder();
+  const out = await pushOnce(db, account, r.send);
+  assert.deepEqual(r.slots, [[1, 3, 4]]);
+  assert.equal(out.remaining, 3, "the receipted slot is not counted");
+  const s = accepter();
+  const done = await pushOnce(db, account, s.send);
+  assert.deepEqual(s.slots, [[1, 3, 4]]);
+  assert.equal(done.acknowledged, 3);
+  assert.equal(done.remaining, 0);
+  assert.equal((await installation(db, account)).acked_install_seq, 4);
+});
+
+test("pushes of a few facts each send the next unreceipted slots, across receipted ones, and count what is left", async () => {
+  const { db, account } = await fresh();
+  const a = await newAuthor(db, account);
+  const journal: EntryRow[] = [];
+  for (let i = 1; i <= 7; i++) journal.push(await append(db, account, a.author_id, note(`n${i}`)));
+  await receipted(db, account, journal, [3, 6]);
+  const s = accepter();
+  const bounds = { ...defaultBounds, max_operations: 2 };
+  const left: number[] = [];
+  for (let i = 0; i < 4; i++) left.push((await pushOnce(db, account, s.send, bounds)).remaining);
+  assert.deepEqual(s.slots, [[1, 2], [4, 5], [7]]);
+  assert.deepEqual(left, [3, 1, 0, 0]);
+  assert.equal((await installation(db, account)).acked_install_seq, 7);
+});
+
+test("an entry of another installation in the journal is neither sent nor counted", async () => {
+  const { db, account } = await fresh();
+  const a = await newAuthor(db, account);
+  const journal: EntryRow[] = [];
+  for (let i = 1; i <= 3; i++) journal.push(await append(db, account, a.author_id, note(`n${i}`)));
+  await tx(db, ["journal"], "readwrite", (t) => req(t.objectStore("journal").put({ ...journal[1]!, install_id: crypto.randomUUID() })));
+  const r = recorder();
+  const out = await pushOnce(db, account, r.send);
+  assert.deepEqual(r.slots, [[1, 3]]);
+  assert.equal(out.remaining, 2);
+});
+
+/** wholeDismissal is "Remove all from inbox" of n episodes as one fact, as the version before list actions were split journaled it. */
+function wholeDismissal(n: number) {
+  const refs = Array.from({ length: n }, (_, i) => {
+    const id = `e1:${i.toString(16).padStart(64, "0")}`;
+    return {
+      episode_id: id,
+      podcast_id: `p1:${"0".repeat(64)}`,
+      generation_id: `g1:${"0".repeat(64)}`,
+      occurrence: { k: "guid", v: `urn:uuid:${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`, enclosure_url: `https://media.example.com/episodes/${i}/audio-file.mp3`, title: `Episode ${i}: a title of an ordinary length` },
+    };
+  });
+  return { type: "inbox.dismiss_all", targets: refs.map((r) => ({ entity: "episode", id: r.episode_id, generation: r.generation_id })), payload: { episodes: refs } };
+}
+
+test("a whole fact split in its place moves the slots after it: pushes of a few facts send every fact once, in the new order, also when a reload comes between the split and its push", async () => {
+  const opened = await fresh();
+  let db = opened.db;
+  const account = opened.account;
+  const a = await newAuthor(db, account);
+  await append(db, account, a.author_id, note("before"));
+  const whole = await append(db, account, a.author_id, wholeDismissal(800));
+  const after = [await append(db, account, a.author_id, note("after-a")), await append(db, account, a.author_id, note("after-b"))];
+  // A server that takes no fact larger than 300 KB: the whole fact (about 400 KB) is one no request can carry, and is split.
+  const bounds = { ...defaultBounds, max_operations: 2, max_framed_fact_bytes: 300_000 };
+  assert.ok(canonical(whole.fact).length > 300_000);
+  const s = server();
+  await pushOnce(db, account, s.send, bounds);
+  assert.equal(s.consumed, 1);
+  // The split is journaled, then the connection fails before its push is answered; the page reloads.
+  await assert.rejects(pushOnce(db, account, async () => { throw new Error("offline"); }, bounds));
+  db.close();
+  db = await openDB(indexedDB, db.name);
+  const split = await unacknowledged(db, account);
+  const parts = split.length - after.length;
+  assert.ok(parts >= 2, "the whole fact is split");
+  assert.deepEqual(split.map((e) => e.install_seq), split.map((_, i) => 2 + i), "its parts in its place, the facts after it moved up behind them");
+  assert.deepEqual(split.slice(parts).map((e) => e.op_id), after.map((e) => e.op_id));
+  const out = await pushAll(db, account, s.send, bounds);
+  assert.equal(out.remaining, 0);
+  const slots = split.map((e) => e.install_seq);
+  assert.deepEqual(s.requests.slice(1).map((r) => (r.operations as { install_seq: number }[]).map((o) => o.install_seq)), slots.flatMap((_, i) => (i % 2 ? [] : [slots.slice(i, i + 2)])));
+  assert.deepEqual(s.facts.map((f) => f.type), ["test.note", ...new Array(parts).fill("inbox.dismiss_all"), "test.note", "test.note"]);
+  assert.deepEqual(s.facts.slice(1 + parts).map((f) => f.op_id), after.map((e) => e.op_id), "each once, in their order");
+  assert.equal(s.facts[1 + parts]!.previous_op_id, s.facts[parts]!.op_id, "the fact after it follows its last part");
+  const named = s.facts.slice(1, 1 + parts).flatMap((f) => (f.payload as { episodes: { episode_id: string }[] }).episodes.map((x) => x.episode_id));
+  assert.deepEqual(named, (whole.fact.payload as { episodes: { episode_id: string }[] }).episodes.map((x) => x.episode_id));
+});
+
+test("a journal saved before the push's indexes keeps its entries: the upgrade indexes them, and the push sends and counts them as before", async () => {
+  // The database as the previous version (3) left it: the journal without its slot and receipt indexes.
+  const name = `journal-upgrade-${++n}`;
+  const account = crypto.randomUUID();
+  const install = crypto.randomUUID();
+  const old: IDBDatabase = await new Promise((resolve, reject) => {
+    const q = indexedDB.open(name, 3);
+    q.onupgradeneeded = () => {
+      const db = q.result;
+      db.createObjectStore("installations", { keyPath: "account_id" });
+      db.createObjectStore("authors", { keyPath: "author_id" }).createIndex("account", "account_id");
+      db.createObjectStore("journal", { keyPath: ["account_id", "install_seq"] }).createIndex("op", ["account_id", "op_id"]);
+      db.createObjectStore("sessions", { keyPath: ["account_id", "session_id"] }).createIndex("episode", ["account_id", "episode.episode_id"]);
+      db.createObjectStore("leases", { keyPath: "account_id" });
+      db.createObjectStore("retained", { keyPath: ["account_id", "install_id", "install_seq"] });
+    };
+    q.onsuccess = () => resolve(q.result);
+    q.onerror = () => reject(q.error);
+  });
+  const facts: Fact[] = [1, 2, 3, 4].map((i) => ({ op_id: crypto.randomUUID(), author_id: "a", author_seq: i, dependencies: [], type: "test.note", type_version: 1, client_time: 0, targets: [], payload: { text: `n${i}` } }));
+  await new Promise<void>((resolve) => {
+    const t = old.transaction(["installations", "journal"], "readwrite");
+    t.objectStore("installations").put({ account_id: account, install_id: install, instance_nonce: "x", next_install_seq: 5, acked_install_seq: 0, registered: true, cursor: cursor(1), lineage: null, paused: null, predecessors: [] });
+    facts.forEach((fact, i) =>
+      t.objectStore("journal").put({ account_id: account, install_seq: i + 1, install_id: install, op_id: fact.op_id, fact, receipt: i === 1 ? receiptOf(fact, 3) : null, receipt_lineage: i === 1 ? { log_id: LOG1, epoch: 1 } : null, waiting: null, created_at: 0 }),
+    );
+    t.oncomplete = () => resolve();
+  });
+  old.close();
+  const db = await openDB(indexedDB, name);
+  assert.equal((await entries(db, account)).length, 4, "nothing lost");
+  const r = recorder();
+  const out = await pushOnce(db, account, r.send);
+  assert.deepEqual(r.slots, [[1, 3, 4]]);
+  assert.equal(out.remaining, 3);
+  db.close();
 });

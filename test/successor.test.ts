@@ -2,8 +2,9 @@ import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { openDB } from "../src/journal/db.ts";
-import { acknowledge, append, entries, installation, newAuthor, updateInstallation } from "../src/journal/journal.ts";
+import { acknowledge, append, entries, installation, newAuthor } from "../src/journal/journal.ts";
 import { retainedEntries, takeSuccessor } from "../src/journal/successor.ts";
+import { registered } from "./profile.ts";
 
 let n = 0;
 const device = { name: "Browser", app_version: "1", capabilities: [] };
@@ -12,8 +13,7 @@ const note = (text: string) => ({ type: "test.note", targets: [], payload: { tex
 test("a successor renumbers unacknowledged facts unchanged and keeps acknowledged ones for recovery", async () => {
   const db = await openDB(indexedDB, `succ-${++n}`);
   const account = crypto.randomUUID();
-  const before = await installation(db, account);
-  await updateInstallation(db, account, (r) => (r.registered = true));
+  const before = await registered(db, account);
   const a = await newAuthor(db, account);
   const e1 = await append(db, account, a.author_id, note("acked"));
   const e2 = await append(db, account, a.author_id, note("pending 1"));

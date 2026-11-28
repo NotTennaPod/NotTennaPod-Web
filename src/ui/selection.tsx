@@ -7,7 +7,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { t, w } from "../i18n.ts";
 import type { EpisodeRow } from "../api/views.ts";
-import { Value, type Sync } from "../app/sync.ts";
+import type { Sync } from "../app/sync.ts";
+import { Value } from "../util/value.ts";
 import type { IconName } from "../generated/icons.ts";
 import { Confirm, IconButton, Menu } from "./components.tsx";
 import { Icon } from "./Icon.tsx";
