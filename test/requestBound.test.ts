@@ -250,7 +250,9 @@ test("a server (or proxy) that takes less than the client's bound gets every cha
   tab.schedule(0);
   await until(() => server.consumed.length === 10, "the ten facts before the large one reach the server");
   assert.deepEqual(server.consumed, small.map((e) => e.op_id), "each once, in order");
-  assert.ok(server.pushes[0]!.refused && server.pushes[0]!.ops === 11, "the first push, whole, was refused");
+  const refusedAt = server.pushes.findIndex((p) => p.refused);
+  assert.ok(refusedAt >= 0 && server.pushes[refusedAt]!.ops > 1, "a push of several facts was refused");
+  assert.ok(server.pushes[refusedAt + 1]!.ops < server.pushes[refusedAt]!.ops, "and the next one carried fewer");
   await until(() => tab.unsendable.get(), "the tab says a change cannot be sent");
   assert.equal(tab.refused.get(), null);
   // This tab was opened on a journal it did not make: it still counts the change kept, so

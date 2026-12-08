@@ -91,13 +91,16 @@ test("a push paused by a server too old for its facts resumes once the server is
   b.schedule(0);
   await until(() => server.pushes.length === 2, "the page load sends them again");
   await until(async () => (await paused()) === "version_unsupported", "pushing pauses again");
-  assert.deepEqual(server.pushes[1], facts.map(({ install_seq, op_id }) => ({ install_seq, op_id })), "the same facts, in their slots");
+  // A load's first push is one fact (the server's answer is not known yet): the front of the same facts, in their slots.
+  assert.deepEqual(server.pushes[1], facts.slice(0, server.pushes[1]!.length).map(({ install_seq, op_id }) => ({ install_seq, op_id })), "the same facts, in their slots");
+  assert.ok(server.pushes[1]!.length > 0);
 
   // The server is updated: it restarts, so the running tab's event stream reconnects, and pushing resumes.
   server.updated = true;
+  const updatedAt = server.pushes.length;
   FakeEventSource.last!.dispatchEvent(new Event("open"));
   await until(async () => (await journaled()).every((f) => f.acknowledged), "the changes are acknowledged");
-  assert.deepEqual(server.pushes.at(-1), facts.map(({ install_seq, op_id }) => ({ install_seq, op_id })), "sent as they were journaled");
+  assert.deepEqual(server.pushes.slice(updatedAt).flat(), facts.map(({ install_seq, op_id }) => ({ install_seq, op_id })), "sent as they were journaled");
   assert.deepEqual((await journaled()).map(({ install_seq, op_id }) => ({ install_seq, op_id })), facts.map(({ install_seq, op_id }) => ({ install_seq, op_id })), "nothing journaled was lost or changed");
   assert.equal(await paused(), null);
   await until(() => a.paused.get() === null && a.pending.get() === 0, "the tab no longer says pushing is paused");

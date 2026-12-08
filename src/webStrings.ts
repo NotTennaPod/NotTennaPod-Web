@@ -2,6 +2,7 @@
 // server: kept apart from Android's table and written in its style.
 export const web = {
   server_unreachable: "Cannot reach the NotTennaPod server. Retrying…",
+  server_late: "The NotTennaPod server did not answer in time. This browser's changes are kept, and sent again shortly.",
   push_refused: "The server refused this browser's changes: %1$@ They are kept, and sent again later.",
   credentials_too_long: "The username or the password is too long.",
   credentials_not_saved: "The username and password were not saved: %1$@",

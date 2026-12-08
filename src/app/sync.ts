@@ -5,14 +5,14 @@
 // once per newer head; reconnects, focus, online, a recovery and a successor
 // make them revalidate. With the server unreachable, one banner says so and
 // controls wait.
-import { ApiError, get, post, postKeepalive, refused, request, Unreachable } from "../api/http.ts";
+import { ApiError, get, postKeepalive, refused, request, Unreachable } from "../api/http.ts";
 import type { Counters, Head } from "../api/views.ts";
 import type { EntryRow, Receipt } from "../journal/db.ts";
 import { append, appendAll, entries, installation, lineages, outcomeShown, retire, retireLineage, staleLineage, updateInstallation, type FactBody, type Lineages } from "../journal/journal.ts";
 import { decodeCursor, defaultBounds, leavingPush, pushAll, type Bounds, type PushResponse } from "../journal/pusher.ts";
 import { jsonBytes } from "../journal/jcs.ts";
 import { nextBackoff } from "../util/backoff.ts";
-import { planSuccessor, retainedEntries, SuccessorBusy, takeSuccessor } from "../journal/successor.ts";
+import { planSuccessor, retainedEntries, SuccessorBusy, takeSuccessor, type SuccessorRequest } from "../journal/successor.ts";
 import { recover, type RecoveryState, type RecoveryTransport } from "../journal/recovery.ts";
 import { appVersion, browserName, capabilities, type Session } from "./boot.ts";
 import { reads } from "../api/views.ts";
@@ -33,10 +33,11 @@ export interface Notice {
  * browser's credential already is that successor (an earlier answer reached
  * the browser, and its tab closed before finishing), the server refuses the
  * repeat as a request for its own ID, and the handoff finishes here without
- * registering again. Anything else is the refusal it is.
+ * registering again. Anything else is the refusal it is. `session` asks the
+ * server which installation the browser's session belongs to.
  */
-async function registeredAlready(e: unknown, installId: string): Promise<void> {
-  if (e instanceof ApiError && e.status === 400 && (await get<{ install_id: string | null }>("/v1/session")).install_id === installId) return;
+async function registeredAlready(e: unknown, installId: string, session: () => Promise<{ install_id: string | null }>): Promise<void> {
+  if (e instanceof ApiError && e.status === 400 && (await session()).install_id === installId) return;
   throw e;
 }
 
@@ -50,10 +51,24 @@ async function registeredAlready(e: unknown, installId: string): Promise<void> {
 export const pushDeadline = (bytes: number) => 60_000 + bytes / 16;
 
 /**
- * SendSmaller is a push to send again at once with fewer facts: one its
- * deadline cancelled, or one of several the server refused as too large (413).
+ * SendSmaller is a write to send again at once with fewer facts: a push or a
+ * recovery upload of several its deadline cancelled (`late`), or a push of
+ * several the server refused as too large (413).
  */
-class SendSmaller extends Error {}
+class SendSmaller extends Error {
+  readonly late: boolean;
+  constructor(message: string, late: boolean) {
+    super(message);
+    this.late = late;
+  }
+}
+
+/**
+ * NoAnswer is a sync request its deadline cancelled that cannot be made
+ * smaller (one fact, or a request that carries none): the server or the link
+ * is slow, not gone. It is sent again after a backoff, never in a loop.
+ */
+export class NoAnswer extends Error {}
 
 export class Sync {
   readonly session: Session;
@@ -65,6 +80,8 @@ export class Sync {
   readonly refused = new Value<string | null>(null);
   /** unsendable is whether an unsent change is too large for the server and cannot be split: it and the changes after it are kept, unsent. */
   readonly unsendable = new Value(false);
+  /** late is whether the server last left a sync request unanswered by its deadline (it answers, but too slowly): shown apart from unreachable, until the server answers a request, whatever its answer (a busy server is at work, a refusal has its own banner). */
+  readonly late = new Value(false);
   /** recovery is how far this browser's recovery after a restore has come (null: none running). */
   readonly recovery = new Value<RecoveryState | null>(null);
   readonly notices = new Value<Notice[]>([]);
@@ -97,13 +114,20 @@ export class Sync {
   #pushDeadline: (bytes: number) => number;
   /**
    * #batch is the most facts a push carries: halved after a push its deadline
-   * cancelled or the server refused as too large, down to one fact (or part),
-   * so whole facts move however slow the upload or small the server's (or a
-   * proxy's) bound; doubled back after each push answered. The facts keep their
-   * slots and order: a push always sends the front of what is unsent.
+   * cancelled, the server refused as too large or answered busy, down to one
+   * fact (or part), so whole facts move however slow the upload or small the
+   * server's (or a proxy's) bound; doubled back after each push answered. The
+   * facts keep their slots and order: a push always sends the front of what is
+   * unsent. It starts at one (#probe) on a page load and after the connection
+   * returns, a failure, a successor or a pause ends, so a large push never goes
+   * blind into a refusal (a sign-in, a restored server): one fact finds out
+   * first, and answered pushes grow it back.
    */
-  #batch = defaultBounds.max_operations;
+  #batch = 1;
   #bounds: Bounds;
+  /** #recoveryBatch is #batch for a restore's recovery uploads: halved after one its deadline cancelled, doubled back after each answered. */
+  #recoveryBatch = defaultBounds.max_operations;
+  #recoveryBounds: Bounds;
   /** #prepared is the push a page going away sends (leavingPush), built while the page can read the journal. */
   #prepared: Record<string, unknown> | null = null;
   /** #taken counts the departure pushes built inside a journaling transaction (take): an older read never replaces one. */
@@ -119,6 +143,12 @@ export class Sync {
       ...defaultBounds,
       get max_operations() {
         return self.#batch;
+      },
+    };
+    this.#recoveryBounds = {
+      ...defaultBounds,
+      get max_operations() {
+        return self.#recoveryBatch;
       },
     };
     this.#receipts = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(`nottennapod-receipts:${session.account.account_id}`);
@@ -253,7 +283,15 @@ export class Sync {
       if (this.#shown === head) this.#shown = s;
       return;
     }
-    if (restored) await this.successor(false, head, from);
+    if (restored) {
+      try {
+        await this.successor(false, head, from);
+      } catch (e) {
+        // The plan stays recorded: the push loop finishes it when it asks again.
+        this.#failed(e);
+        return;
+      }
+    }
     await retire(this.session.db, this.account, head);
     this.schedule(0);
   }
@@ -296,7 +334,7 @@ export class Sync {
     if (counters && (!c || !sameLineage(c.head, head) || head.seq > c.head.seq)) {
       this.counters.set({ head: { log_id: head.log_id, epoch: head.epoch, seq: head.seq }, counters });
     }
-    if (display) void this.shown(head);
+    if (display) void this.shown(head).catch((e: unknown) => console.error("sync: shown", e));
   }
 
   /**
@@ -337,6 +375,7 @@ export class Sync {
       this.#retryLater();
       return false;
     }
+    this.#probe(); // the new installation's first push finds out how the server takes it
     this.#revalidate();
     return true;
   }
@@ -347,7 +386,11 @@ export class Sync {
    * plan's IDs are reused, so the request is the same.
    */
   async #handoff(freshNonce: boolean, head: Head | undefined, recovery: boolean, from: string): Promise<void> {
-    await takeSuccessor(this.session.db, this.account, (body) => post("/v1/installations/successor", body).catch((e: unknown) => registeredAlready(e, body.install_id)), {
+    const register: SuccessorRequest = (body) =>
+      this.#answered(body, (signal) => request("POST", "/v1/installations/successor", body, signal)).catch((e: unknown) =>
+        registeredAlready(e, body.install_id, () => this.#answered(undefined, (signal) => get<{ install_id: string | null }>("/v1/session", undefined, signal))),
+      );
+    await takeSuccessor(this.session.db, this.account, register, {
       freshNonce,
       recovery,
       from,
@@ -366,7 +409,7 @@ export class Sync {
   async #complete(head?: Head): Promise<boolean> {
     const inst = await installation(this.session.db, this.account);
     if (inst.successor || inst.cursor || !inst.registered) return false;
-    const h = head ?? (await reads.summary()).head;
+    const h = head ?? (await this.#answered(undefined, (signal) => reads.summary(signal))).head;
     let done = false;
     await updateInstallation(this.session.db, this.account, (r) => {
       if (r.successor || r.cursor || staleLineage(r, h)) return;
@@ -405,7 +448,14 @@ export class Sync {
       // Only that handoff: if another tab finishes it meanwhile, none is taken here.
       const inst = await installation(this.session.db, this.account);
       if (inst.successor && !(await this.successor(false, undefined, inst.install_id))) return; // another tab registers it
-      const rec = await recover(this.session.db, this.account, recoveryApi);
+      // A recovery opens with the restored lineage's cursor, so the server
+      // answers it without a snapshot view: a successor after a refused push
+      // (the summary's answer lost, or a reload that finished it) gets it first.
+      // Without one, nothing is pushed either (no_cursor), and a view gives it.
+      const now = await installation(this.session.db, this.account);
+      const unopened = !!now.recovery && !now.recovery.finished && !now.recovery.opened;
+      if (unopened && !now.cursor) await this.#complete();
+      const rec = unopened && !(await installation(this.session.db, this.account)).cursor ? null : await recover(this.session.db, this.account, this.#recoveryApi, this.#recoveryBounds);
       if (rec) {
         this.recovery.set(rec);
         if (rec.recovered > 0) this.#revalidate();
@@ -413,15 +463,21 @@ export class Sync {
       if (this.#versionCheck) {
         // A server that refused this browser's facts as too new pauses pushing until it is
         // updated (PROTOCOL §10.2): the same facts are sent again, and a refusal pauses again.
+        let resumed = false;
         await updateInstallation(this.session.db, this.account, (r) => {
-          if (r.paused === "version_unsupported") r.paused = null;
+          if (r.paused === "version_unsupported") {
+            r.paused = null;
+            resumed = true;
+          }
         });
+        if (resumed) this.#probe();
         this.#versionCheck = false;
       }
       const pushedAs = (await installation(this.session.db, this.account)).install_id;
       const out = await pushAll(this.session.db, this.account, (body) => this.#send(body), this.#bounds);
       await this.#fromJournal();
       this.connection.set("online");
+      this.late.set(false);
       this.refused.set(null);
       if (out.stopped === "lineage_mismatch" || out.stopped === "conflict") {
         // A restored server, or another profile sharing this transport.
@@ -446,21 +502,7 @@ export class Sync {
       if (out.waiting) this.#retryLater();
       else this.#backoff = 0;
     } catch (e) {
-      if (e instanceof Unreachable) {
-        this.connection.set("unreachable");
-        this.#retryLater();
-      } else if (e instanceof SendSmaller) {
-        this.schedule(0); // at once, smaller: a deadline's time is spent already
-      } else if (e instanceof ApiError && (e.code === "server_busy" || e.code === "rate_limited")) {
-        this.schedule((e.retryAfter ?? 5) * 1000);
-      } else if (e instanceof ApiError && e.status === 400) {
-        // A refusal that will not pass by itself: say so, keep the changes, and try again later.
-        this.connection.set("online");
-        this.refused.set(e.message);
-        this.#retryLater();
-      } else {
-        this.#retryLater();
-      }
+      this.#failed(e);
     } finally {
       this.#running = false;
       if (this.#again) {
@@ -472,26 +514,111 @@ export class Sync {
   }
 
   /**
+   * #failed takes what a sync request failed with (the push loop's, or a
+   * successor a view's restore started), says so where a person should know,
+   * and has the push loop ask again: whatever failed, sync always resumes by
+   * itself.
+   */
+  #failed(e: unknown): void {
+    if (e instanceof Unreachable) {
+      this.connection.set("unreachable");
+      this.late.set(false);
+      this.#probe();
+      this.#retryLater();
+    } else if (e instanceof SendSmaller) {
+      if (e.late) this.late.set(true);
+      this.schedule(0); // at once, smaller: a deadline's time is spent already
+    } else if (e instanceof NoAnswer) {
+      // Nothing smaller to send: the server is slow, so wait before asking again.
+      this.connection.set("online");
+      this.late.set(true);
+      this.#retryLater();
+    } else if (e instanceof ApiError && (e.code === "server_busy" || e.code === "rate_limited")) {
+      // A server at work: no failure, nothing to show; asked again when it says.
+      this.connection.set("online");
+      this.schedule((e.retryAfter ?? 5) * 1000);
+    } else if (e instanceof ApiError && e.status === 400) {
+      // A refusal that will not pass by itself: say so, keep the changes, and try again later.
+      this.connection.set("online");
+      this.refused.set(e.message);
+      this.#retryLater();
+    } else {
+      this.#probe();
+      this.#retryLater();
+    }
+  }
+
+  /**
    * #send sends one push; one unanswered by its deadline is cancelled, so it
    * never holds the loop, and the loop sends it again smaller (SendSmaller), as
-   * it does one of several facts the server refuses as too large.
+   * it does one of several facts the server refuses as too large. A push of
+   * one fact unanswered is NoAnswer: sent again after a backoff. The next push
+   * after a busy answer to several facts is smaller too.
    */
   async #send(body: Record<string, unknown>): Promise<PushResponse> {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), this.#pushDeadline(jsonBytes(body)));
     const sent = (body.operations as unknown[]).length;
     try {
-      const r = await request<PushResponse>("POST", "/v1/push", body, ac.signal);
+      const r = await this.#answered(body, (signal) => request<PushResponse>("POST", "/v1/push", body, signal));
       this.#batch = Math.min(defaultBounds.max_operations, this.#batch * 2);
       return this.#received(r);
     } catch (e) {
       const tooLarge = e instanceof ApiError && e.status === 413 && sent > 1;
-      if (!ac.signal.aborted && !tooLarge) throw e;
-      this.#batch = Math.max(1, Math.floor(sent / 2));
-      throw new SendSmaller(tooLarge ? "push: too large for the server" : "push: no answer in time");
+      const late = e instanceof NoAnswer && sent > 1;
+      if (tooLarge || late || (e instanceof ApiError && e.code === "server_busy" && sent > 1)) this.#batch = Math.max(1, Math.floor(sent / 2));
+      if (tooLarge || late) throw new SendSmaller(tooLarge ? "push: too large for the server" : "push: no answer in time", late);
+      throw e;
+    }
+  }
+
+  /**
+   * #answered runs one sync request under the push deadline for its body
+   * (pushDeadline): unanswered by then, it is cancelled and is NoAnswer, so
+   * no request holds the push loop however a connection stalls. Any answer
+   * from the server (a success, busy, a refusal) ends `late`.
+   */
+  async #answered<T>(body: unknown, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), this.#pushDeadline(body === undefined ? 0 : jsonBytes(body)));
+    try {
+      const r = await run(ac.signal);
+      this.late.set(false);
+      return r;
+    } catch (e) {
+      if (ac.signal.aborted) throw new NoAnswer("sync: no answer in time");
+      if (e instanceof ApiError) this.late.set(false);
+      throw e;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * #recoveryApi is the server's recovery API (PROTOCOL §6.11), each request
+   * under its deadline. An upload of several entries unanswered is sent again
+   * at once with fewer; one answered grows the batch back. A busy answer keeps
+   * the batch: the same upload repeated waits for the derivation still running.
+   */
+  readonly #recoveryApi: RecoveryTransport = {
+    snapshot: (body) => this.#answered(body, (signal) => request("POST", "/v1/snapshot", body, signal)),
+    inventory: (body) => this.#answered(body, (signal) => request("POST", "/v1/sync/recovery/inventory", body, signal)),
+    upload: async (body) => {
+      const sent = (body.entries as unknown[]).length;
+      try {
+        const r = await this.#answered(body, (signal) => request<Awaited<ReturnType<RecoveryTransport["upload"]>>>("POST", "/v1/sync/recovery/upload", body, signal));
+        this.#recoveryBatch = Math.min(defaultBounds.max_operations, this.#recoveryBatch * 2);
+        return r;
+      } catch (e) {
+        if (!(e instanceof NoAnswer) || sent <= 1) throw e;
+        this.#recoveryBatch = Math.max(1, Math.floor(sent / 2));
+        throw new SendSmaller("recovery: no answer in time", true);
+      }
+    },
+    finish: (body) => this.#answered(body, (signal) => request("POST", "/v1/sync/recovery/finish", body, signal)),
+  };
+
+  /** #probe makes the next push one fact: the first after the connection returns, a failure, a successor or a pause. */
+  #probe(): void {
+    this.#batch = 1;
   }
 
   /**
@@ -584,6 +711,7 @@ export class Sync {
         if (opened) {
           this.#revalidate();
           this.#versionCheck = true;
+          this.#probe();
           this.schedule(0);
         }
         opened = true;
@@ -616,6 +744,7 @@ export class Sync {
     window.addEventListener("focus", focus);
     const online = () => {
       this.#revalidate();
+      this.#probe();
       this.schedule(0);
     };
     window.addEventListener("online", online);
@@ -635,11 +764,3 @@ export class Sync {
     };
   }
 }
-
-/** recoveryApi is the server's recovery API (PROTOCOL §6.11). */
-const recoveryApi: RecoveryTransport = {
-  snapshot: (body) => post("/v1/snapshot", body),
-  inventory: (body) => post("/v1/sync/recovery/inventory", body),
-  upload: (body) => post("/v1/sync/recovery/upload", body),
-  finish: (body) => post("/v1/sync/recovery/finish", body),
-};

@@ -139,7 +139,12 @@ async function recoverOnce(db: IDBDatabase, account: string, api: RecoveryTransp
   }
   if (!inst.recovery.opened) {
     try {
-      await api.snapshot({ mode: "recovery", recovery_id: inst.recovery.recovery_id, install_id: inst.install_id, acked_install_seq: inst.acked_install_seq });
+      // The browser reads nothing of the snapshot: it only opens the recovery. Its cursor (of
+      // the restored lineage, which the successor took) lets the server answer the prefix
+      // without a snapshot view, and one item is the least a view's page can hold.
+      const opening: Record<string, unknown> = { mode: "recovery", recovery_id: inst.recovery.recovery_id, install_id: inst.install_id, acked_install_seq: inst.acked_install_seq, limit: 1 };
+      if (inst.cursor) opening.cursor = inst.cursor;
+      await api.snapshot(opening);
     } catch (e) {
       // A recovery opened by an earlier installation of this profile: start a new one under this one.
       if (e instanceof ApiError && e.status === 403) {

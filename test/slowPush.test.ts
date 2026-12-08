@@ -66,8 +66,8 @@ test("a slow upload gets a multi-megabyte prefix through in smaller pushes, then
   const db = await openDB(indexedDB, "slow-push");
   await registered(db, account, { cursor, lineage });
   const author = await newAuthor(db, account);
-  // Twenty facts of about 100 KB of UTF-8 each (two bytes a character): a bulk action's prefix of 2 MB.
-  for (let i = 0; i < 20; i++) await append(db, account, author.author_id, { type: "test.note", targets: [], payload: { text: "é".repeat(50_000) } });
+  // Forty facts of about 100 KB of UTF-8 each (two bytes a character): a bulk action's prefix of 4 MB.
+  for (let i = 0; i < 40; i++) await append(db, account, author.author_id, { type: "test.note", targets: [], payload: { text: "é".repeat(50_000) } });
   const journaled = await entries(db, account);
   const deadlines: number[] = [];
   const tab = await tabSync(db, account, author, {
@@ -81,8 +81,10 @@ test("a slow upload gets a multi-megabyte prefix through in smaller pushes, then
 
   tab.schedule(0);
   await until(async () => (await unsent()) === 0, "the whole prefix is acknowledged");
-  assert.ok(server.pushes[0]!.ops === 20 && server.pushes[0]!.cancelled, "the first push, whole, was cancelled at its deadline");
-  assert.equal(deadlines[0], server.pushes[0]!.bytes, "the deadline counts the body's UTF-8 bytes");
+  const cancelled = server.pushes.findIndex((p) => p.cancelled);
+  assert.ok(cancelled >= 0 && server.pushes[cancelled]!.ops > 1, "a push of several facts was cancelled at its deadline");
+  assert.ok(server.pushes[cancelled + 1]!.ops < server.pushes[cancelled]!.ops, "and the next one carried fewer");
+  assert.deepEqual(deadlines, server.pushes.map((p) => p.bytes), "each deadline counts its body's UTF-8 bytes");
   assert.deepEqual(server.consumed, journaled.map((e) => ({ op_id: e.op_id, install_seq: e.install_seq })), "each fact once, in its slot, in order");
 
   // A later edit goes out too.

@@ -45,6 +45,7 @@ export function Shell({ route, children }: { route: Route; children: ComponentCh
   const paused = useValue(sync.paused);
   const refused = useValue(sync.refused);
   const unsendable = useValue(sync.unsendable);
+  const late = useValue(sync.late);
   const notices = useValue(sync.notices);
   const working = useValue(workingValue);
   useEffect(() => reportFailuresTo((text) => sync.notify(text)), [sync]);
@@ -135,6 +136,11 @@ export function Shell({ route, children }: { route: Route; children: ComponentCh
         {unreachable && (
           <div class="banner" role="alert">
             {w("server_unreachable")}
+          </div>
+        )}
+        {!unreachable && late && (
+          <div class="banner" role="status">
+            {w("server_late")}
           </div>
         )}
         {!unreachable && waiting && waiting.length > 0 && (

@@ -35,6 +35,7 @@ const { Sync } = await import("../src/app/sync.ts");
 const head = { log_id: "6a1f0e2c-1111-4222-8333-944455556666", epoch: 1, seq: 1 };
 // A contract cursor: the canonical JSON of {digest, epoch, log_id, seq}, in that order.
 const cursor = cursorAt(head.seq, head);
+const restored = { log_id: head.log_id, epoch: 2, seq: 1 };
 const refusal = { outcome: "not_applied", reason: "generation_closed" } as const;
 
 /** answer is the server's reply to a push: every operation refused with generation_closed. */
@@ -78,6 +79,9 @@ function answerOf(path: string, body: Record<string, any>): string {
     out = { results: body.entries.map((e: { op_id: string }) => ({ kind: "fact", id: e.op_id, status: inventory })) };
   } else if (path === "/v1/sync/recovery/upload") {
     out = { head: cursor, results: body.entries.map((e: { receipt: Receipt }) => ({ kind: "fact", id: e.receipt.op_id, status: "joined" })) };
+  } else if (path === "/v1/read/summary") {
+    // The restored server's head (a new epoch of the log): a successor without a cursor takes it before its recovery opens.
+    out = { head: { ...restored, cursor: cursorAt(restored.seq, restored) } };
   }
   if (path.startsWith("/v1/sync/recovery/") || path === "/v1/snapshot") recoveryCalls.push(path);
   return JSON.stringify(out);
