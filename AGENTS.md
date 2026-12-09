@@ -8,6 +8,14 @@ It is one of four NotTennaPod repositories, checked out side by side: NotTennaPo
 
 The target is AntennaPod's latest tagged release. The code is currently built around AntennaPod 3.12.1; when a new release comes out, compare it with what the code was built around and update the app, its generated wording and icons, its tests and its test data. The [README](README.md) covers building, testing and the code layout, and [ACTOR-PROTOCOL](docs/ACTOR-PROTOCOL.md) the web actor for the integration acceptance.
 
+## The pillars
+
+These are of the utmost importance, in every change:
+- The code is elegant and simple, with low technical debt: as simple as it can be while doing what it needs to do, and no simpler. Prefer the simple solution to the complex one. Build each rule once, in the code that owns it, and extend what exists instead of adding a second path. Refactor when a fix needs it.
+- Fix the problems that matter, at their cause, and move on. Don't chase edge cases that don't matter, and don't build complex patchworks of code or patches on patches.
+- Delicate things still require rigor. Anything that could lose or change a person's data, such as sync, backups, restores, migrations, imports and exports, gets careful design and tests that prove it. Rigor still means one clear design, never a patchwork of guards.
+- Never spin in endless rounds of review and fixes on anything, delicate work included. Fix what matters, verify it once, and move on.
+
 ## Rules that matter
 
 - Nothing the person did is lost: every action is committed to the pending-write journal in IndexedDB before the app calls it done, so a reload or a closed tab loses nothing and the next page load sends what is left.
