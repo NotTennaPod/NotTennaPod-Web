@@ -16,8 +16,7 @@ import { Icon } from "../ui/Icon.tsx";
 import { formatAbbrev, durationLong } from "../ui/format.ts";
 import { plainText } from "./Podcast.tsx";
 import { uuid } from "../util/random.ts";
-import { ImportProgress, useImportJob } from "../ui/ImportProgress.tsx";
-import * as importJob from "../app/importJob.ts";
+import { ImportFileInput, ImportProgress, useImportJob } from "../ui/ImportProgress.tsx";
 import { busy as importBusy } from "../app/importMachine.ts";
 import { maxCredentialBytes } from "../app/feedLogin.ts";
 
@@ -188,25 +187,13 @@ function Import() {
   const opml = useRef<HTMLInputElement>(null);
   const database = useRef<HTMLInputElement>(null);
   // Android's AddPodcastTextView rows: a button (reached with Tab) that opens its own file chooser.
-  const picker = (kind: "opml" | "android_db", accept: string, label: string, input: RefObject<HTMLInputElement | null>) => (
+  const picker = (kind: "opml" | "android_db", label: string, input: RefObject<HTMLInputElement | null>) => (
     <>
       <button type="button" class="add-podcast-row" disabled={busy} onClick={() => input.current?.click()}>
         <Icon name="download" />
         <span>{label}</span>
       </button>
-      <input
-        ref={input}
-        type="file"
-        accept={accept}
-        hidden
-        onChange={(e) => {
-          const el = e.target as HTMLInputElement;
-          const f = el.files?.[0];
-          // Cleared, so the same file can be chosen again (to continue its upload).
-          el.value = "";
-          if (f) importJob.choose(f, kind);
-        }}
-      />
+      <ImportFileInput kind={kind} input={input} />
     </>
   );
   return (
@@ -214,8 +201,8 @@ function Import() {
       <h3>{t("import_export_pref")}</h3>
       <p class="secondary">{w("import_explanation")}</p>
       <div class="add-podcast-rows">
-        {picker("opml", ".opml,.xml,text/xml,text/x-opml", t("opml_add_podcast_label"), opml)}
-        {picker("android_db", ".db,application/octet-stream", t("database_import_label"), database)}
+        {picker("opml", t("opml_add_podcast_label"), opml)}
+        {picker("android_db", t("database_import_label"), database)}
       </div>
       <ImportProgress view={view} />
     </div>

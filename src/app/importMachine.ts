@@ -22,10 +22,15 @@ export interface ImportRow {
   status: Status;
   reason?: string;
   result?: unknown;
+  /** replace: a Replace library (PROTOCOL §17.16), whose finish needs the username. */
+  replace?: boolean;
+  /** updated_at: when the import last changed; a published replace's is when it replaced the library. */
+  updated_at?: number;
 }
 
 export interface Phase {
-  phase: "reading" | "importing" | "finishing";
+  /** backing_up and publishing are a replace's (PROTOCOL §17.16). */
+  phase: "reading" | "importing" | "finishing" | "backing_up" | "publishing";
   done: number;
   total: number;
 }
@@ -89,7 +94,7 @@ export function parseImport(v: unknown): ImportRow | undefined {
   return v as unknown as ImportRow;
 }
 
-const phases = new Set(["reading", "importing", "finishing"]);
+const phases = new Set(["reading", "importing", "finishing", "backing_up", "publishing"]);
 const refreshStatuses = new Set(["running", "done", "expired", "unavailable"]);
 
 /** phase: a processing import's step, or null (not known). */
@@ -164,6 +169,8 @@ export type Notice =
   | { n: "wrong_file"; expected: string }
   | { n: "cancelled" }
   | { n: "other_import"; file: string }
+  /** A Replace library is continued only through its confirmation (Settings → Backup & restore). */
+  | { n: "replace_in_settings" }
   | { n: "error"; message: string };
 
 export type JobState =
@@ -248,8 +255,10 @@ export function guarded(s: JobState): boolean {
   return s.k === "hashing" || s.k === "reserving" || s.k === "uploading" || s.k === "finishing";
 }
 
-/** busy: the import rows are disabled. */
-export const busy = guarded;
+/** busy: the import rows are disabled, while the tab's work runs and while the server processes the import. */
+export function busy(s: JobState): boolean {
+  return guarded(s) || s.k === "processing";
+}
 
 /** following: the job polls the server (processing, or a first refresh running). */
 export function following(s: JobState): boolean {
@@ -455,8 +464,13 @@ export function mountReceived(s: JobState & { k: "interrupted" }, out: Outcome<u
   return { state: { ...s, im: p }, next: stop };
 }
 
-/** chooseCheck refuses, before reading it, a file that cannot be the one an upload is waiting for. */
-export function chooseCheck(s: JobState, file: FileInfo): Notice | undefined {
+/**
+ * chooseCheck refuses, before reading it, a file that cannot be the one an
+ * upload is waiting for, and an interrupted Replace library continued without
+ * its confirmation (confirm): its finish needs the typed username.
+ */
+export function chooseCheck(s: JobState, file: FileInfo, confirm?: string): Notice | undefined {
+  if (s.k === "interrupted" && s.im.replace && confirm === undefined) return { n: "replace_in_settings" };
   if (s.k === "interrupted" && (file.size !== s.im.size || file.kind !== s.im.kind)) return { n: "wrong_file", expected: s.im.file_name };
   if (file.size > maxFile) return { n: "error", message: "too_large" };
   return undefined;

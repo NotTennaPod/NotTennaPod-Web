@@ -225,6 +225,15 @@ for (const dir of ["ltr", "rtl"] as const) {
         await page.locator(".episode").nth(2).getByRole("checkbox").click({ modifiers: ["Shift"] });
         for (const p of await problems(page)) found.push(`multi select: ${p}`);
         await page.screenshot({ path: join(root, ".work", "layout-shots", browserName, `${dir}-${width}-multi-select.png`) });
+        // Replace library's confirmation, with the account's devices: inside the window, then closed with Escape.
+        await page.goto(server.base + "/settings");
+        await page.locator("input[type=file][accept^='.db,application/octet-stream,.opml']").setInputFiles({ name: "a-replacement-library-file-with-a-long-name.opml", mimeType: "text/x-opml", buffer: Buffer.from("<opml/>") });
+        const replace = page.getByRole("dialog", { name: "Replace library" });
+        await expect(replace.locator(".device-list li").first()).toBeVisible();
+        for (const p of await problems(page)) found.push(`replace library: ${p}`);
+        await page.screenshot({ path: join(root, ".work", "layout-shots", browserName, `${dir}-${width}-replace-library.png`) });
+        await page.keyboard.press("Escape");
+        await expect(replace).toHaveCount(0);
         expect(found).toEqual([]);
       });
     }
@@ -420,6 +429,120 @@ test("keyboard only: the drawer, a menu and an episode's actions", async ({ page
   await expect(page.getByText(/added to favorites|removed from favorites/)).toBeVisible();
 });
 
+// Protocol 2 (the server's protocol range stubbed to offer it, its pushes answered busy so changes
+// wait): the status line's note of changes a restore couldn't recover, Settings' Use the server's
+// library and the Synchronization log, and the confirmation with its grouped list, at 360 and 1280px,
+// left-to-right and right-to-left: inside the window, long feed addresses and change names wrapped,
+// the dialog's buttons apart; the keyboard opens the confirmation, Escape closes it and discards nothing.
+for (const dir of ["ltr", "rtl"] as const) {
+  test.describe(dir, () => {
+    test.use({ locale: dir === "rtl" ? "ar" : "en-US", timezoneId: "UTC" });
+    test("protocol 2: the restore's note, Use the server's library, its confirmation and the Synchronization log at 360 and 1280px", async ({ page, browserName }) => {
+      await page.route("**/v1/info", async (route) => {
+        const res = await route.fetch();
+        await route.fulfill({ response: res, json: { ...(await res.json()), protocol: { min: 1, max: 2 } } });
+      });
+      let pushed = 0;
+      // On the context, so a push sent as a page goes (keepalive) is answered the same.
+      await page.context().route("**/v1/push", async (route) => {
+        pushed++;
+        await route.fulfill({ status: 503, json: { error: "server_busy", message: "Busy.", retry_after: 600 } });
+      });
+      await signIn(page);
+      const long = `https://feeds.example/${"a".repeat(120)}.xml`;
+      // A change waiting to be sent, and the log's lines of a restore, written as the app writes them.
+      await page.evaluate(async (url) => {
+        const who = await (await fetch("/v1/session")).json();
+        const account = who.account.account_id as string;
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const r = indexedDB.open("nottennapod");
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        await new Promise<void>((resolve, reject) => {
+          const t = db.transaction(["installations", "journal", "log"], "readwrite");
+          const insts = t.objectStore("installations");
+          const g = insts.get(account);
+          g.onsuccess = () => {
+            const inst = g.result;
+            // A type version no server knows: should one ever reach the server, it is refused unconsumed and changes nothing.
+            const fact = (type: string, payload: Record<string, unknown>, targets: unknown[] = []) => ({ op_id: crypto.randomUUID(), author_id: crypto.randomUUID(), author_seq: 1, dependencies: [], type, type_version: 99, client_time: Date.UTC(2026, 10, 20), targets, payload });
+            const facts = [fact("podcast.subscribe", { url }), fact("favorite.set", { on: true }, [{ entity: "episode", id: crypto.randomUUID() }])];
+            for (const f of facts) {
+              t.objectStore("journal").add({ account_id: account, install_seq: inst.next_install_seq, install_id: inst.install_id, op_id: f.op_id, fact: f, receipt: null, receipt_lineage: null, waiting: null, created_at: Date.now() });
+              inst.next_install_seq++;
+            }
+            insts.put(inst);
+            const log = t.objectStore("log");
+            log.add({ account_id: account, time: Date.UTC(2026, 10, 27, 9, 0), kind: "reconnect", text: "Reconnected after 45 days away; nothing was waiting to be sent." });
+            log.add({ account_id: account, time: Date.UTC(2026, 10, 27, 9, 30), kind: "restore", text: "The server was restored from a backup. Everything up to 27 Nov 2026, 09:12 was recovered. 12 changes recovered. Some changes could not be recovered:", items: [`Subscribe — ${url} (12 Mar 2026)`, "Mark as played (12 Mar 2026)"], lost: 2 });
+          };
+          t.oncomplete = () => resolve();
+          t.onerror = () => reject(t.error);
+        });
+        db.close();
+      }, long);
+      const found: string[] = [];
+      const shot = (name: string) => join(root, ".work", "layout-shots", browserName, `${dir}-${name}.png`);
+      for (const width of [360, 1280]) {
+        await page.setViewportSize({ width, height: 800 });
+        await page.goto(server.base + "/home");
+        const note = page.getByRole("link", { name: "2 changes couldn't be recovered" });
+        await expect(note).toBeVisible();
+        for (const p of await problems(page)) found.push(`${width} note: ${p}`);
+        await page.screenshot({ path: shot(`${width}-restore-note`) });
+      }
+      await page.getByRole("link", { name: "2 changes couldn't be recovered" }).click();
+      const log = page.locator(".sync-log");
+      await expect(log.getByRole("heading", { name: "Synchronization log" })).toBeVisible();
+      for (const width of [360, 1280]) {
+        await page.setViewportSize({ width, height: 800 });
+        await page.goto(server.base + "/settings");
+        await expect(log.getByText(/^The server was restored from a backup\./)).toBeVisible();
+        const use = page.getByRole("button", { name: "Use the server's library" });
+        await expect(use).toBeEnabled();
+        const sectionProblems = async (state: string, el: typeof log) => {
+          await el.scrollIntoViewIfNeeded();
+          for (const p of await problems(page)) found.push(`${width} ${state}: ${p}`);
+          found.push(
+            ...(await el.evaluate((root, s) => {
+              const out: string[] = [];
+              const outer = root.getBoundingClientRect();
+              for (const x of root.querySelectorAll("p, li, button, h2")) {
+                const r = x.getBoundingClientRect();
+                if (r.width === 0) continue;
+                if (r.left < outer.left - 1 || r.right > outer.right + 1) out.push(`${s}: "${(x.textContent ?? "").slice(0, 30)}" is outside`);
+                if (x.scrollWidth > x.clientWidth + 1) out.push(`${s}: "${(x.textContent ?? "").slice(0, 30)}" is wider than itself`);
+              }
+              const buttons = [...root.querySelectorAll(".dialog-buttons button")].map((b) => b.getBoundingClientRect());
+              if (buttons.length === 2 && Math.min(buttons[0]!.right, buttons[1]!.right) - Math.max(buttons[0]!.left, buttons[1]!.left) > 1 && Math.min(buttons[0]!.bottom, buttons[1]!.bottom) - Math.max(buttons[0]!.top, buttons[1]!.top) > 1) out.push(`${s}: the buttons overlap`);
+              return out;
+            }, `${width} ${state}`)),
+          );
+        };
+        await sectionProblems("log", log);
+        await page.screenshot({ path: shot(`${width}-sync-log`) });
+        await use.focus();
+        await page.keyboard.press("Enter");
+        const d = page.getByRole("dialog", { name: "Discard 2 changes?" });
+        await expect(d).toBeVisible();
+        await expect(d.getByText(`Subscriptions: subscribed to ${long}`)).toBeVisible();
+        await expect(d.getByText("Favorites: 1 added, 0 removed")).toBeVisible();
+        await expect(d.getByText("These earlier changes can't be recovered either way:")).toHaveCount(0);
+        const box = (await d.boundingBox())!;
+        if (box.x < -1 || box.x + box.width > width + 1) found.push(`${width} confirmation: the dialog spans ${box.x}..${box.x + box.width}px`);
+        await sectionProblems("confirmation", d);
+        await d.screenshot({ path: shot(`${width}-use-server-library-dialog`) });
+        await page.keyboard.press("Escape");
+        await expect(d).toBeHidden();
+      }
+      expect(found).toEqual([]);
+      expect(pushed).toBeGreaterThan(0); // the changes waited: nothing was discarded
+      await expect(page.getByRole("button", { name: "Use the server's library" })).toBeEnabled();
+    });
+  });
+}
+
 // Save recovery key: Settings' warning and action, then each state of the dialog (the server's answers
 // stubbed: form, message, working, requested, confirming, a failed confirmation, an expired download),
 // at 360 and 1280px: inside the window, nothing wider than the dialog, no button over another,
@@ -571,7 +694,7 @@ for (const dir of ["ltr", "rtl"] as const) {
         await page.goto(server.base + "/settings");
         const section = page.locator(".server-section");
         const now = section.locator(".server-backup-now");
-        await expect(section.getByText(/^Backups taken by hand: 128 \(200\.0 GB\)\./)).toBeVisible();
+        await expect(section.getByText(/^Backups never deleted automatically: 128 \(200\.0 GB\)\./)).toBeVisible();
         await expect(section.getByText(/^Databases kept by restores: 12 \(9\.0 GB\)/)).toBeVisible();
         const check = async (state: string) => {
           await now.scrollIntoViewIfNeeded();

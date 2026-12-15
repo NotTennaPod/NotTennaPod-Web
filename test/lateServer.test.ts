@@ -3,8 +3,8 @@
 // unanswered is asked again after a backoff (never in a loop) and the tab
 // says the server did not answer in time, apart from not reaching it; the
 // first push after a page load or a lost connection is one fact, growing back
-// as pushes are answered; a push of several the server answers busy is sent
-// smaller; and a restore's recovery opens with the browser's cursor, its
+// as pushes are answered; a push of several the server answers busy at once is
+// sent again the same size; and a restore's recovery opens with the browser's cursor, its
 // requests each under a deadline, so one left unanswered never holds the tab's
 // sync, and an upload of several is sent again smaller. Whatever a request
 // meets (no answer, a busy server, no connection), sync resumes by itself:
@@ -111,7 +111,7 @@ test("the first push of a page load, and the first after the connection returns,
   assert.deepEqual(after.map((p) => p.ops), [1, 2, 4, 3], "one fact first after the connection returns, then doubling");
 });
 
-test("a push of several facts the server answers busy is sent again smaller after the wait it asks for", async () => {
+test("a push of several facts the server answers busy at once is sent again after the wait it asks for, the same size", async () => {
   const { db, account, author } = await profile(12);
   let busy = 0;
   answer = (c) => {
@@ -124,7 +124,8 @@ test("a push of several facts the server answers busy is sent again smaller afte
   await until(async () => busy > 0 && (await entries(db, account)).every((e) => e.receipt), "every fact is pushed");
   const ops = pushes().map((p) => p.ops);
   const refused = ops.findIndex((k) => k >= 4);
-  assert.ok(refused >= 0 && ops[refused + 1]! < ops[refused]!, `the push after the busy one is smaller (${ops.join(", ")})`);
+  // A busy answer that came at once (a fence, a derivation) says nothing of the push's size (PROTOCOL §17.20).
+  assert.ok(refused >= 0 && ops[refused + 1] === ops[refused], `the push after the busy one is the same (${ops.join(", ")})`);
   assert.equal(tab.late.get(), false, "a busy server is at work: nothing to say");
 });
 

@@ -882,7 +882,7 @@ test("Android's keyboard shortcuts: P and Space play and pause, J and K skip, th
   await bar(page).getByRole("button", { name: "Fast-forward" }).click();
   await expect.poll(async () => (await audio(page)).t).toBeGreaterThanOrEqual(t2 + 29_000);
   await expect(bar(page).getByRole("slider", { name: "Position" })).toBeVisible();
-  await page.screenshot({ path: ".work/player-bar-wide.png" });
+  await page.screenshot({ path: test.info().outputPath("player-bar-wide.png") });
   // Speed presets: add the current speed, remove it with Delete, add it again and remove it with a right-click
   // (Android's long press).
   const pd = await openPlayer(page);
@@ -940,4 +940,35 @@ test("a logout in another tab first saves where this tab was playing", async () 
   await settled(page);
   expect((await listening(page, 1)).position, "the position at the logout was saved").toBeGreaterThanOrEqual(before - 500);
   expect((await audio(page)).t).toBeGreaterThanOrEqual(before - 500);
+});
+
+test("a phone's last listen changes the paused bar and open player without changing the library", async () => {
+  await settled(page);
+  const device = await signInDevice(page);
+  const first = await devicePushes(page, device, 2, "session.start", { session_id: crypto.randomUUID(), start_position: 23_000, activity: true });
+  expect(first.status).toBe("accepted");
+  await expect(bar(page).locator(".player-bar-title")).toHaveText("Player episode 2", { timeout: 30_000 });
+  const before = await listening(page, 2);
+  const dialog = await openPlayer(page);
+  const next = await devicePushes(page, first.device, 4, "session.start", { session_id: crypto.randomUUID(), start_position: 31_000, activity: true });
+  expect(next.status).toBe("accepted");
+  const pausedAt = await listening(page, 4);
+  await expect(dialog).toContainText("Player episode 4", { timeout: 30_000 });
+  await expect(dialog.getByRole("slider", { name: "Position" })).toHaveValue("31000");
+  if (await page.evaluate(() => "mediaSession" in navigator)) {
+    expect(await page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe("Player episode 4");
+  }
+  await page.keyboard.press("Escape");
+  await expect(bar(page).locator(".player-bar-title")).toHaveText("Player episode 4");
+  await settled(page);
+  expect(await listening(page, 2)).toEqual(before);
+  expect(await listening(page, 4)).toEqual(pausedAt);
+  await bar(page).getByRole("button", { name: "Play", exact: true }).click();
+  await reaches(page, 33_000);
+  await bar(page).getByRole("button", { name: "Pause" }).click();
+  await paused(page);
+  await settled(page);
+  const resumed = await listening(page, 4);
+  expect(resumed.position).toBeGreaterThanOrEqual(33_000);
+  expect(resumed.claim).not.toBe(next.op);
 });

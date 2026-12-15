@@ -25,6 +25,8 @@ type Override = (path: string, init: RequestInit, effect: () => Response) => Res
 class FakeServer {
   imports: Held[] = [];
   log: string[] = [];
+  /** bodies are the JSON bodies sent, by request ("METHOD path"). */
+  bodies: [string, unknown][] = [];
   overrides: Override[] = [];
   private next = 1;
 
@@ -60,6 +62,7 @@ class FakeServer {
     const path = String(input);
     const method = init.method ?? "GET";
     this.log.push(`${method} ${path}`);
+    if (init.body) this.bodies.push([`${method} ${path}`, JSON.parse(String(init.body))]);
     const effect = () => this.route(method, path, init);
     for (const o of this.overrides) {
       const r = await o(`${method} ${path}`, init, effect);
@@ -76,7 +79,11 @@ class FakeServer {
     if (method === "POST" && path === "/v1/import") {
       const live = this.live();
       if (live) return live.row.fingerprint === body.fingerprint ? this.json(200, this.rowOf(live, true)) : this.error(409, "import_exists");
-      const h: Held = { row: { import_id: `i${this.next++}`, kind: body.kind, fingerprint: body.fingerprint, size: body.size, file_name: body.file_name, status: "uploading" }, chunks: new Map(), polls: 0 };
+      const h: Held = {
+        row: { import_id: `i${this.next++}`, kind: body.kind, fingerprint: body.fingerprint, size: body.size, file_name: body.file_name, status: "uploading", ...(body.replace && { replace: true }) },
+        chunks: new Map(),
+        polls: 0,
+      };
       this.imports.push(h);
       return this.json(201, this.rowOf(h, false));
     }
@@ -99,7 +106,8 @@ class FakeServer {
         const chunks = [...h.chunks].sort((a, b) => a[0] - b[0]).map(([n, b]) => [n, b.length]);
         p.received = { chunks, bytes: chunks.reduce((s, c) => s + c[1]!, 0) };
       }
-      if (h.row.status === "processing") p.processing = h.polls > 1 ? { phase: "importing", done: 1, total: 2 } : null;
+      // A replace backs the library up, then publishes it (PROTOCOL §17.16).
+      if (h.row.status === "processing") p.processing = h.row.replace ? { phase: h.polls > 1 ? "publishing" : "backing_up", done: 0, total: 0 } : h.polls > 1 ? { phase: "importing", done: 1, total: 2 } : null;
       if (h.row.status === "published") p.refresh = { status: "done", total: 2, attempted: 2, succeeded: 2, failed: 0, until: 1 };
       return this.json(200, p);
     }
@@ -112,6 +120,7 @@ class FakeServer {
       if (h.row.status === "uploading") {
         const all = Buffer.concat([...h.chunks].sort((a, b) => a[0] - b[0]).map(([, b]) => b));
         if (all.length !== h.row.size || createHash("sha256").update(all).digest("hex") !== h.row.fingerprint) return this.error(400, "invalid_request");
+        if (h.row.replace && body.confirm !== "owner") return this.error(400, "invalid_request");
         h.row.status = "processing";
       }
       return this.json(200, this.rowOf(h, false));
@@ -391,4 +400,47 @@ test("Start again, its replacement reservation held and then lost: the same file
   await until("published", published);
   assert.equal(s.imports.length, 2);
   assert.deepEqual(s.log.filter((l) => l.startsWith("PUT ")), ["PUT /v1/import/i2/chunks/0", "PUT /v1/import/i2/chunks/1", "PUT /v1/import/i2/chunks/2"]);
+});
+
+test("Replace library: reserved as a replace, finished with the username typed, its backup and publication followed to the report", async () => {
+  const s = fresh();
+  const phases: string[] = [];
+  const off = job.subscribe(() => {
+    const st = job.snapshot().state;
+    if (st.k === "processing" && st.phase) phases.push(st.phase.phase);
+  });
+  job.choose(fileOf(4 * MiB).file, "android_db", "owner");
+  await until("published", published);
+  off();
+  assert.deepEqual(s.bodies.find(([r]) => r === "POST /v1/import")?.[1], {
+    kind: "android_db", fingerprint: s.imports[0]!.row.fingerprint, size: 4 * MiB, file_name: "AntennaPodBackup.db", replace: true,
+  });
+  assert.deepEqual(s.bodies.find(([r]) => r === "POST /v1/import/i1/finish")?.[1], { confirm: "owner" });
+  assert.deepEqual([...new Set(phases)], ["backing_up", "publishing"]);
+  assert.ok(!states.includes("failed"), states.join());
+  // A plain import is reserved and finished as before.
+  const plain = fresh();
+  job.choose(fileOf(1 * MiB, 2).file, "android_db");
+  await until("published", published);
+  assert.equal((plain.bodies.find(([r]) => r === "POST /v1/import")?.[1] as Record<string, unknown>).replace, undefined);
+  assert.deepEqual(plain.bodies.find(([r]) => r === "POST /v1/import/i1/finish")?.[1], {});
+});
+
+test("an interrupted Replace library is never finished without the username: continued only with its confirmation", async () => {
+  const s = fresh();
+  const { data, file } = fileOf(7 * MiB);
+  s.hold(data, "AntennaPodBackup.db", [[0, 0, 3 * MiB]]).row.replace = true;
+  job.attach();
+  await until("interrupted", (st) => st.k === "interrupted");
+  // The same file chosen where no confirmation was typed (Add podcast's rows): refused before anything is read or sent.
+  const sent = s.log.length;
+  job.choose(file, "android_db");
+  assert.deepEqual(job.snapshot().notice, { n: "replace_in_settings" });
+  assert.equal(job.snapshot().state.k, "interrupted");
+  assert.deepEqual(s.log.slice(sent), []);
+  // Continued through Replace library's confirmation: the missing chunks, then the finish with the username.
+  job.choose(file, "android_db", "owner");
+  await until("published", published);
+  assert.deepEqual(s.bodies.find(([r]) => r === "POST /v1/import/i1/finish")?.[1], { confirm: "owner" });
+  assert.ok(!states.includes("mismatch"), states.join());
 });

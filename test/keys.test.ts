@@ -20,7 +20,7 @@ test("keys map to Android's actions, except in fields, with modifiers, or Space 
       ["j", "rewind"], ["a", "rewind"], [",", "rewind"],
       ["k", "fast_forward"], ["d", "fast_forward"], [".", "fast_forward"],
       ["+", "volume_up"], ["w", "volume_up"], ["-", "volume_down"], ["s", "volume_down"], ["m", "mute"],
-      ["Enter", null], ["x", null], ["ArrowLeft", null],
+      ["Enter", null], ["x", null],
     ];
     for (const [key, action] of expected) assert.equal(press(key), action, key);
     assert.equal(press("p", null), "toggle", "focus nowhere");
@@ -38,6 +38,38 @@ test("keys map to Android's actions, except in fields, with modifiers, or Space 
     }
     assert.equal(press("t", el("p"), {}, "settings"), null, "T only scrolls a list");
     assert.equal(press("b", el("p"), {}, "home"), null, "B only scrolls a list");
+  } finally {
+    await win.happyDOM.close();
+  }
+});
+
+test("horizontal arrows jump ten seconds except in fields and controls with their own arrows", async () => {
+  const win = new Window();
+  try {
+    Object.assign(globalThis, { Element: win.Element });
+    const { keyAction } = await import("../src/app/keys.ts");
+    const doc = win.document;
+    doc.body.innerHTML = `
+      <button id="play">Play</button>
+      <div class="player-screen" role="dialog">
+        <button id="back">Back</button>
+        <div class="seek-bar"><input id="position" type="range"></div>
+      </div>
+      <input id="field"><textarea id="notes"></textarea><select id="choice"></select>
+      <div contenteditable="true"><b id="text"></b></div>
+      <button role="tab" id="tab"></button>
+      <input type="range" id="speed">
+      <div role="menu"><button role="menuitemcheckbox" id="item"></button></div>
+      <dialog><button id="ok">OK</button></dialog>`;
+    for (const [key, action] of [["ArrowLeft", "rewind"], ["ArrowRight", "forward_ten"]] as const) {
+      const press = (id: string, mods: Partial<KeyboardEvent> = {}) =>
+        keyAction({ key, target: doc.getElementById(id) as unknown as Element, ctrlKey: false, altKey: false, metaKey: false, ...mods }, "home");
+      for (const id of ["play", "back", "position"]) {
+        assert.equal(press(id), action, id);
+        for (const modifier of ["ctrlKey", "altKey", "metaKey"]) assert.equal(press(id, { [modifier]: true }), null, modifier);
+      }
+      for (const id of ["field", "notes", "choice", "text", "speed", "tab", "item", "ok"]) assert.equal(press(id), null, id);
+    }
   } finally {
     await win.happyDOM.close();
   }

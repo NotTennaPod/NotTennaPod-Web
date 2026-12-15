@@ -27,6 +27,7 @@ export interface ImportStatus {
   status: string;
   reason?: string;
   result?: ImportResult;
+  replace?: boolean;
 }
 
 function reason(r: string): string {
@@ -85,18 +86,29 @@ function Entries({ title, entries }: { title: WebKey; entries: Entry[] | null | 
   );
 }
 
+/**
+ * statusText says how the import ended. A replace that a restore of the backup
+ * taken before it undid (PROTOCOL §17.16: the restore fails it as
+ * interrupted_by_restore) is said to be undone, not to have failed.
+ */
+function statusText(status: ImportStatus, what: string): string {
+  switch (status.status) {
+    case "published":
+      return status.replace ? w("replace_status_published", what) : w("import_status_published", what);
+    case "failed":
+      if (!status.replace) return w("import_status_failed", what, status.reason ?? "");
+      return status.reason === "interrupted_by_restore" ? w("replace_status_undone", what) : w("replace_status_failed", what, status.reason ?? "");
+    default:
+      return w("import_status_running", what);
+  }
+}
+
 export function ImportReport({ status }: { status: ImportStatus }) {
   const what = status.kind === "opml" ? w("import_kind_opml") : w("import_kind_android_db");
   const r = status.result;
   return (
     <div class="import-report" role="status">
-      <p>
-        {status.status === "published"
-          ? w("import_status_published", what)
-          : status.status === "failed"
-            ? w("import_status_failed", what, status.reason ?? "")
-            : w("import_status_running", what)}
-      </p>
+      <p>{statusText(status, what)}</p>
       {r && (
         <>
           <p>

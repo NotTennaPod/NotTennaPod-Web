@@ -1,11 +1,12 @@
 // Starting the app in a tab (PROTOCOL §12): which account the session
 // belongs to, the profile's installation for it (registered once, kept in
 // IndexedDB with its nonce), and this tab load's own author (PROTOCOL §12).
-import { ApiError, endGeneration, get, post, useAccount } from "../api/http.ts";
+import { ApiError, endGeneration, get, negotiate, post, useAccount } from "../api/http.ts";
 import { openDB, type AuthorRow, type InstallationRow } from "../journal/db.ts";
 import { installation, newAuthor, updateInstallation } from "../journal/journal.ts";
 import { takeSuccessor } from "../journal/successor.ts";
 import { offerState, setOffer } from "../ui/recoveryKey.ts";
+import { w } from "../i18n.ts";
 
 export interface Account {
   account_id: string;
@@ -42,15 +43,44 @@ export function database(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
+// signedInKey marks a browser profile that was signed in and did not log out
+// itself: when its session ends otherwise (the account's library replaced, a
+// password changed, a device removed, a session unused for 30 days), the
+// sign-in screen says it was logged out.
+const signedInKey = "nottennapod-signed-in";
+
+function markSignedIn(on: boolean): void {
+  try {
+    if (on) localStorage.setItem(signedInKey, "1");
+    else localStorage.removeItem(signedInKey);
+  } catch {
+    /* storage unavailable: the sign-in screen gives no reason */
+  }
+}
+
+/** endedReason is why the sign-in screen shows, once: a session that ended while the browser was signed in. */
+function endedReason(): string | undefined {
+  try {
+    if (localStorage.getItem(signedInKey) === null) return undefined;
+  } catch {
+    return undefined;
+  }
+  markSignedIn(false);
+  return w("signed_out_reason");
+}
+
 /** boot finds the session's account and readies the profile's installation for it. */
 export async function boot(): Promise<BootResult> {
   let who: { account: Account; install_id: string | null };
+  // The protocol this tab speaks to the server, asked beside the session: protocol 1 when it can't be read.
+  const negotiated = negotiate().catch(() => 1);
   try {
     who = await get<{ account: Account; install_id: string | null }>("/v1/session");
+    await negotiated;
   } catch (e) {
     if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
       const info = await get<{ setup_required: boolean }>("/v1/info");
-      return { kind: "signed_out", setupRequired: info.setup_required, reason: e.status === 403 ? e.message : undefined };
+      return { kind: "signed_out", setupRequired: info.setup_required, reason: e.status === 403 ? e.message : endedReason() };
     }
     throw e;
   }
@@ -98,6 +128,7 @@ export async function boot(): Promise<BootResult> {
     inst = await updateInstallation(db, account.account_id, (r) => (r.registered = true));
   }
   const author = await newAuthor(db, account.account_id);
+  markSignedIn(true);
   return { kind: "signed_in", session: { account, db, installation: inst, author } };
 }
 
@@ -136,6 +167,7 @@ export async function signOut(): Promise<void> {
   } catch (e) {
     if (!(e instanceof ApiError && e.status === 401)) throw e;
   }
+  markSignedIn(false);
   useAccount(undefined);
   announce("signed_out");
 }

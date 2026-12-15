@@ -172,7 +172,7 @@ test("backoff: 1 s doubling to 30 s, never below Retry-After", () => {
   assert.deepEqual([s.after, s.waiting, s.next.c], [9000, true, "progress"]);
 });
 
-test("terminal and waiting-for-the-person states release the rows and the unload prompt", () => {
+test("terminal and waiting-for-the-person states release the rows and the unload prompt; processing keeps the rows", () => {
   const on: JobState[] = [
     { k: "hashing", file: { name: "a", size, kind: "opml" }, read: 0 },
     { k: "reserving", file: { name: "a", size, kind: "opml" }, fingerprint: "f" },
@@ -180,9 +180,11 @@ test("terminal and waiting-for-the-person states release the rows and the unload
     finishing,
   ];
   for (const s of on) assert.deepEqual([guarded(s), busy(s)], [true, true], s.k);
+  // The server processing the import: the rows stay disabled (a running import), and leaving loses nothing.
+  const processing: JobState = { k: "processing", im: row("processing"), phase: null };
+  assert.deepEqual([guarded(processing), busy(processing)], [false, true]);
   const off: JobState[] = [
     { k: "idle" },
-    { k: "processing", im: row("processing"), phase: null },
     { k: "published", im: row("published") },
     { k: "failed", im: row("failed", { reason: "invalid_file: x" }) },
     { k: "interrupted", im: row("uploading") },

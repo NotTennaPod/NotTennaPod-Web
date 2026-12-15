@@ -1,12 +1,14 @@
 // Settings: the account (Android's Synchronization page for this server):
-// who is logged in, the account's devices with removal, password change,
-// diagnostics, the account's import, logging out (warning about changes not
-// yet sent), and the administrators' account management (PROTOCOL §5 API) and
-// service page (backups, with Back up now, and the recovery key).
+// who is logged in, Use the server's library and the Synchronization log
+// (protocol 2), the account's devices with removal, Android's Backup &
+// restore (the library's export and import), password change, diagnostics,
+// the account's import, logging out (warning about changes not yet sent), and
+// the administrators' account management (PROTOCOL §5 API) and service page
+// (backups, with Back up now, and the recovery key).
 import { useEffect, useRef, useState } from "preact/hooks";
-import { t, w } from "../i18n.ts";
-import { ApiError, get, post, request } from "../api/http.ts";
-import { reads, type Installation } from "../api/views.ts";
+import { t, w, wp } from "../i18n.ts";
+import { ApiError, get, post, protocolVersion, request } from "../api/http.ts";
+import { liveDevices, reads, type Installation } from "../api/views.ts";
 import { signOut } from "../app/boot.ts";
 import { useSync } from "../app/context.ts";
 import { useView, useValue } from "../app/useView.ts";
@@ -17,7 +19,12 @@ import { recoveryProblems, recoveryState, type RecoveryProblem, type RecoverySta
 import { bytes, formatAbbrev } from "../ui/format.ts";
 import { leavePlayer } from "../player/instance.ts";
 import { RecoveryKeyDialog } from "../ui/RecoveryKeyDialog.tsx";
+import { BackupRestore } from "../ui/BackupRestore.tsx";
 import { onSaved as onRecoveryKeySaved, recoveryKeySaved } from "../ui/recoveryKey.ts";
+import type { LogEntry } from "../journal/db.ts";
+import { clearLog, markSeen, readLog } from "../journal/synclog.ts";
+import { unsentFacts } from "../journal/reconnect.ts";
+import { summarize, type Summary } from "../journal/changes.ts";
 
 function Devices({ devices, onChange }: { devices: Installation[]; onChange: () => void }) {
   const [removing, setRemoving] = useState<Installation>();
@@ -25,22 +32,20 @@ function Devices({ devices, onChange }: { devices: Installation[]; onChange: () 
     <section class="settings-group">
       <h2>{w("devices_label")}</h2>
       <ul class="device-list">
-        {devices
-          .filter((d) => !d.revoked)
-          .map((d) => (
-            <li key={d.install_id}>
-              <span>
-                <strong>{d.current ? `${d.name} (${w("this_browser")})` : d.name}</strong>
-                <br />
-                <span class="secondary">{w("last_seen", formatAbbrev(d.last_seen_at))}</span>
-              </span>
-              {!d.current && (
-                <button class="text-button" onClick={() => setRemoving(d)}>
-                  {w("revoke_device")}
-                </button>
-              )}
-            </li>
-          ))}
+        {liveDevices(devices).map((d) => (
+          <li key={d.install_id}>
+            <span>
+              <strong>{d.current ? `${d.name} (${w("this_browser")})` : d.name}</strong>
+              <br />
+              <span class="secondary">{w("last_seen", formatAbbrev(d.last_seen_at))}</span>
+            </span>
+            {!d.current && (
+              <button class="text-button" onClick={() => setRemoving(d)}>
+                {w("revoke_device")}
+              </button>
+            )}
+          </li>
+        ))}
       </ul>
       {removing && (
         <Confirm
@@ -480,6 +485,126 @@ function ImportSection() {
 }
 
 /**
+ * UseServerLibrary is Use the server's library (PROTOCOL §17.9): a deliberate
+ * action that discards this browser's unsent changes and shows the server's
+ * library. Its confirmation lists them, grouped and counted, and after a
+ * restore, apart, the changes that can't be recovered either way. Shown
+ * disabled, with "Nothing waiting to be sent", while nothing is.
+ */
+function UseServerLibrary() {
+  const sync = useSync();
+  const pending = useValue(sync.pending);
+  const changed = useValue(sync.log);
+  const [waiting, setWaiting] = useState(0);
+  useEffect(() => {
+    unsentFacts(sync.session.db, sync.account).then((f) => setWaiting(f.length), () => {});
+  }, [sync, pending, changed]);
+  const [asking, setAsking] = useState<{ summary: Summary; kept: RecoveryProblem[] }>();
+  const open = async () => {
+    const [facts, kept] = await Promise.all([unsentFacts(sync.session.db, sync.account), recoveryProblems(sync.session.db, sync.account)]);
+    setWaiting(facts.length);
+    if (facts.length) setAsking({ summary: summarize(facts), kept });
+  };
+  return (
+    <>
+      <button class="outlined-button" disabled={waiting === 0} onClick={() => void open()}>
+        {t("ntp_server_use_library_title")}
+      </button>
+      {waiting === 0 && <p class="secondary">{w("use_server_library_nothing")}</p>}
+      {asking && (
+        <Confirm
+          title={w("discard_title", wp("changes", asking.summary.count))}
+          message={w("discard_message")}
+          confirm={w("discard_confirm")}
+          onCancel={() => setAsking(undefined)}
+          onConfirm={async () => {
+            await sync.useServerLibrary();
+            setAsking(undefined);
+          }}
+        >
+          <ul class="change-groups">
+            {asking.summary.lines.map((l) => (
+              <li key={l} dir="auto">{l}</li>
+            ))}
+          </ul>
+          {asking.kept.length > 0 && (
+            <>
+              <p>{w("discard_cant_recover")}</p>
+              <ul class="change-groups">
+                {asking.kept.map((k) => (
+                  <li key={k.op_id} dir="auto">{k.text}</li>
+                ))}
+              </ul>
+            </>
+          )}
+        </Confirm>
+      )}
+    </>
+  );
+}
+
+/**
+ * SyncLog is the Synchronization log (PROTOCOL §17.9, §17.14): reconnections,
+ * late merges, a restore's outcome with what couldn't be recovered, and what
+ * Use the server's library discarded, newest first. Showing it is seeing it:
+ * the status line's note goes.
+ */
+function SyncLog() {
+  const sync = useSync();
+  const changed = useValue(sync.log);
+  const [lines, setLines] = useState<LogEntry[]>();
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    readLog(sync.session.db, sync.account).then(setLines, () => {});
+    markSeen(sync.session.db, sync.account).then((n) => n > 0 && sync.logChanged(), () => {});
+  }, [sync, changed]);
+  useEffect(() => {
+    if (lines && location.hash === "#sync-log") ref.current?.scrollIntoView();
+  }, [lines !== undefined]);
+  if (!lines || (lines.length === 0 && protocolVersion() < 2)) return null;
+  const kind: Record<LogEntry["kind"], string> = {
+    reconnect: w("log_kind_reconnect"),
+    late: w("log_kind_late"),
+    restore: w("log_kind_restore"),
+    lost: w("log_kind_lost"),
+    discard: w("log_kind_discard"),
+    aside: w("log_kind_aside"),
+  };
+  return (
+    <section class="settings-group sync-log" id="sync-log" ref={ref}>
+      <h2>{t("ntp_server_log_title")}</h2>
+      {lines.length === 0 ? (
+        <p class="secondary">{t("ntp_server_log_empty_head")}</p>
+      ) : (
+        <>
+          <ul>
+            {lines.map((l) => (
+              <li key={l.id}>
+                <span class="secondary">
+                  {kind[l.kind]} · {formatAbbrev(l.time)}
+                </span>
+                <br />
+                <span dir="auto">{l.text}</span>
+                {l.items && l.items.length > 0 && (
+                  <ul>
+                    {l.items.map((item, i) => (
+                      <li key={i} dir="auto">{item}</li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            ))}
+          </ul>
+          <button class="text-button" onClick={() => void clearLog(sync.session.db, sync.account).then(() => sync.logChanged())}>
+            {w("log_clear")}
+          </button>
+        </>
+      )}
+    </section>
+  );
+}
+
+/**
  * Recovery says what this browser still holds for recovery after a
  * restore: changes not sent yet, and changes the server would not take.
  */
@@ -510,30 +635,31 @@ function Recovery() {
 export function Settings() {
   const sync = useSync();
   const view = useView((signal) => reads.summary(signal), []);
-  const pending = useValue(sync.pending);
   const [confirmOut, setConfirmOut] = useState(false);
   const [outBusy, setOutBusy] = useState(false);
   const [outFailed, setOutFailed] = useState<string>();
   const account = sync.session.account;
-  const out = () => {
+  const out = async (confirmed: boolean) => {
     setConfirmOut(false);
     setOutBusy(true);
     setOutFailed(undefined);
-    // The player's last save is made under this account, and sent if the server takes it in time;
-    // the import's job stops before the sign-out (its chunks stay on the server for this account).
-    leavePlayer(sync)
-      .then(() => sync.pushed(3000))
-      .then(() => {
-        detachImport();
-        return signOut();
-      })
-      .then(
-      () => location.assign("/"),
-      (err: unknown) => {
+    try {
+      // Read at the press. Settings may have just opened or another tab may have made a change.
+      if (!confirmed && (await unsentFacts(sync.session.db, sync.account)).length > 0) {
         setOutBusy(false);
-        setOutFailed(err instanceof ApiError ? `${w("sign_out_failed")} ${err.message}` : w("sign_out_failed"));
-      },
-    );
+        setConfirmOut(true);
+        return;
+      }
+      // Save under this account and stop the import before signing out. Its chunks stay on the server.
+      await leavePlayer(sync);
+      await sync.pushed(3000);
+      detachImport();
+      await signOut();
+      location.assign("/");
+    } catch (err) {
+      setOutBusy(false);
+      setOutFailed(err instanceof ApiError ? `${w("sign_out_failed")} ${err.message}` : w("sign_out_failed"));
+    }
   };
   return (
     <section>
@@ -541,7 +667,7 @@ export function Settings() {
       <section class="settings-group">
         <h2>{w("account_label")}</h2>
         <p>{w("signed_in_as", account.username, location.host)}</p>
-        <button class="outlined-button" disabled={outBusy} onClick={() => (pending > 0 ? setConfirmOut(true) : out())}>
+        <button class="outlined-button" disabled={outBusy} onClick={() => void out(false)}>
           {t("synchronization_logout")}
         </button>
         {outFailed && (
@@ -549,9 +675,13 @@ export function Settings() {
             {outFailed}
           </p>
         )}
+        {protocolVersion() >= 2 && <UseServerLibrary />}
       </section>
       <Recovery />
+      <SyncLog />
       {!view.data ? <Loading /> : <Devices devices={view.data.installations} onChange={view.reload} />}
+      {/* An account without a commit has no library (PROTOCOL §11.5): only it takes an import. */}
+      <BackupRestore empty={view.data ? view.data.head.seq === 0 : undefined} devices={view.data?.installations ?? []} />
       <ImportSection />
       <Password />
       <Diagnostics />
@@ -563,7 +693,7 @@ export function Settings() {
           message={w("sign_out_pending")}
           confirm={w("sign_out_anyway")}
           onCancel={() => setConfirmOut(false)}
-          onConfirm={out}
+          onConfirm={() => out(true)}
         />
       )}
     </section>

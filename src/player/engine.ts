@@ -6,7 +6,7 @@
 // lease in IndexedDB; listening is never refused because of the lease. A page
 // load exports what an earlier one left and restores the current episode
 // paused, without a fact.
-import type { EpisodeRow, Head, PodcastRow, Summary } from "../api/views.ts";
+import type { EpisodeRow, Head, LatestListening, PodcastRow, Summary } from "../api/views.ts";
 import { provenance, type Place, type Placement } from "../app/actions.ts";
 import { addToQueue } from "../app/queueOps.ts";
 import { acceptedLineage, lineages, uuid } from "../journal/journal.ts";
@@ -282,6 +282,10 @@ function laterHead(a: Head, b: Head): boolean {
   return a.epoch !== b.epoch ? a.epoch > b.epoch : a.seq >= b.seq;
 }
 
+function advances(next: LatestListening, seen?: LatestListening): boolean {
+  return !seen || next.last_played > seen.last_played || (next.last_played === seen.last_played && next.episode_id > seen.episode_id);
+}
+
 /** A decision on a view's position record (PROTOCOL §8.6): move the paused player to it, or only take it as the baseline. */
 type Decision = { adopt: Observed } | { rebaseline: Observed } | null;
 
@@ -386,7 +390,7 @@ export class Player {
       episode: c?.info ?? null,
       playing: this.#playing,
       position: c ? (c.loaded ? this.#d.media.position : c.position) : 0,
-      duration: c ? this.#d.media.duration || c.duration : 0,
+      duration: c ? (c.loaded && this.#d.media.duration) || c.duration : 0,
     });
   }
 
@@ -519,7 +523,7 @@ export class Player {
   async #prune(lease: LeaseRow): Promise<void> {
     const all = await sessionsOf(this.#d.db, this.#d.account);
     for (const s of all) {
-      if (s.session_id === lease.current?.session_id || !(s.sealed || s.closed) || s.last.index > s.exported_index) continue;
+      if (s.session_id === lease.current?.session_id || s.session_id === lease.clearedSession || !(s.sealed || s.closed) || s.last.index > s.exported_index) continue;
       if (s.resume !== undefined && !s.completed && !all.some((o) => o.episode.episode_id === s.episode.episode_id && o.created_at > s.created_at)) continue;
       if (await entryOf(this.#d.db, this.#d.account, s.last_op)) continue;
       await inPlayer(this.#d.db, async (t) => void t.objectStore("sessions").delete([s.account_id, s.session_id]));
@@ -562,7 +566,18 @@ export class Player {
     }
     // A view of a lineage the profile left is no knowledge: the bar shows what the profile kept.
     if (view && !(await this.#accepted(view))) view = null;
-    const cur: Current = {
+    const cur = this.#restored(c, view);
+    this.#current = cur;
+    await this.#lastPlayedFrom(cur);
+    if (view) await this.#adoptIfNewer(cur, view);
+    this.#live = null;
+    this.#playing = false;
+    this.#show();
+    if (cur.url && c.session_id) await this.#load(cur).catch(() => {});
+  }
+
+  #restored(c: CurrentRow, view: EpisodeView | null): Current {
+    return {
       info: view ? infoOf(view) : { episode_id: c.episode_id, podcast_id: "", title: c.title, podcast: c.podcast, image: c.image, description: null },
       view,
       url: view ? this.#urlOf(view) : null,
@@ -578,13 +593,6 @@ export class Player {
       observed: c.observed ?? null,
       listened: c.listened ?? 0,
     };
-    this.#current = cur;
-    await this.#lastPlayedFrom(cur);
-    if (view) await this.#adoptIfNewer(cur, view);
-    this.#live = null;
-    this.#playing = false;
-    this.#show();
-    if (cur.url) await this.#load(cur).catch(() => {});
   }
 
   /** #lastPlayedFrom takes the episode's last save in this profile, for rewind after pause. */
@@ -739,33 +747,114 @@ export class Player {
       while (this.#refreshAgain && !this.#disposed) {
         this.#refreshAgain = false;
         const cur = this.#current;
-        if (!cur || this.#state.mode !== "here") continue;
+        if (this.#state.mode === "elsewhere") continue;
         const intent = this.#intent;
-        const episodeId = cur.info.episode_id;
-        const asked = this.#announced;
-        const read = this.#read(this.#d.reads.episode(episodeId));
-        this.#refreshRead = { episodeId, read, asked };
-        let view: EpisodeView;
-        try {
-          view = await read;
-          this.#refreshFailed = false;
-        } catch {
-          this.#refreshFailed = true;
-          continue;
-        } finally {
-          if (this.#refreshRead?.read === read) this.#refreshRead = null;
-        }
-        // Known from now on, and kept until applied: a start the application waits behind still uses it
-        // (whoever uses it takes it only if it is of the profile's lineage and the newest).
-        if (this.#current === cur && view.episode.episode_id === cur.info.episode_id) {
-          this.#observation = view;
-          this.#observationAsked = asked;
-        }
-        await this.#run(() => this.#applyRefresh(cur, view, intent));
+        this.#refreshFailed = false;
+        const follow = !this.#playing && !this.#state.busy && this.#followListening(cur, intent);
+        await Promise.all([follow, cur && this.#refreshEpisode(cur, intent)]);
       }
     } finally {
       this.#refreshing = null;
     }
+  }
+
+  /** Follow a different episode only from a complete, newer listening view (§8.7).
+   * The reads run beside commands. The switch itself is a paused restoration,
+   * never a Play, a lease takeover or a finalization of the previous item. */
+  async #followListening(cur: Current | null, intent: number): Promise<void> {
+    try {
+      const { latest_listening: next, head } = await this.#read(this.#d.reads.summary());
+      if (!next || !acceptedLineage(await lineages(this.#d.db, this.#d.account), head)) return;
+      const { db, account } = this.#d;
+      const lease = await getLease(db, account);
+      const same = cur?.info.episode_id === next.episode_id;
+      if (!this.#ownsCurrent(lease)) return;
+      // Another idle tab may already have saved this selection for the profile.
+      if (!advances(next, lease.followed) && (same || lease.current?.episode_id !== next.episode_id)) return;
+      const id = cur?.sessionId ?? lease.clearedSession;
+      const local = id ? await getSession(db, account, id) : undefined;
+      if (local && (local.first_unexported || !(await this.#inPast(local.last_op, head)))) return;
+      const view = same ? null : await this.#read(this.#d.reads.episode(next.episode_id));
+      if (view && (view.head.cursor !== head.cursor || view.episode.last_played !== next.last_played)) {
+        this.#refreshFailed = true;
+        return;
+      }
+      await this.#run(async () => {
+        if (this.#current !== cur || this.#playing || this.#disposed || this.#state.mode === "elsewhere" || intent !== this.#intent) return;
+        if (cur?.view && !laterHead(head, cur.view.head)) return;
+        let chosen: Current | null = null;
+        if (view) {
+          if (!(await this.#accepted(view))) return;
+          const e = view.episode;
+          const claim = claimOf(e);
+          const listened = e.records.last_played?.provenance[0];
+          const start = claim && claim === listened && e.records.position?.provenance[0] === claim;
+          const own = local && ((local.last_listen_op ?? local.last_op) === listened || local.claims.includes(listened ?? ""));
+          if (!e.has_media || !e.podcast.generation_id) return;
+          if (!own && (e.position > 0 || start)) {
+            const position = await this.#localPosition(view);
+            if (!position.settled) return;
+            chosen = this.#selection(view, view, position);
+          }
+        }
+        const adopted = await inPlayer(db, async (t) => {
+          const held = await getLeaseIn(t, account);
+          if (!this.#ownsCurrent(held) || intent !== this.#intent) return false;
+          if (!advances(next, held.followed)) {
+            const row = held.current;
+            if (!view || row?.episode_id !== next.episode_id || row.session_id !== null || held.followed?.last_played !== next.last_played) return false;
+            chosen = this.#restored(row, view);
+            return true;
+          }
+          if (held.current?.episode_id !== cur?.info.episode_id || held.current?.session_id !== cur?.sessionId) return false;
+          const previous = cur?.sessionId ? await getSessionIn(t, account, cur.sessionId) : null;
+          if (intent !== this.#intent || previous?.last_op !== (cur?.sessionId ? local?.last_op : undefined)) return false;
+          held.followed = next;
+          delete held.clearedSession;
+          if (chosen) {
+            if (previous) {
+              previous.closed = true;
+              await putSessionIn(t, previous);
+            }
+            held.current = this.#currentRow(chosen.position, chosen);
+          }
+          await putLeaseIn(t, held);
+          return true;
+        });
+        if (!adopted || !chosen) return;
+        this.#d.media.unload();
+        this.#live = this.#observation = null;
+        this.#current = chosen;
+        this.#set({ error: null });
+        this.#show();
+        if (this.#fence !== null) this.#d.channel.post({ type: "state", page: this.#d.page, fence: this.#fence, current: this.#currentRow(chosen.position) });
+      });
+    } catch {
+      this.#refreshFailed = true;
+    }
+  }
+
+  async #refreshEpisode(cur: Current, intent: number): Promise<void> {
+    const episodeId = cur.info.episode_id;
+    const asked = this.#announced;
+    const read = this.#read(this.#d.reads.episode(episodeId));
+    this.#refreshRead = { episodeId, read, asked };
+    let view: EpisodeView;
+    try {
+      view = await read;
+    } catch {
+      this.#refreshFailed = true;
+      return;
+    } finally {
+      if (this.#refreshRead?.read === read) this.#refreshRead = null;
+    }
+    // Known from now on, and kept until applied: a start the application waits behind still uses it
+    // (whoever uses it takes it only if it is of the profile's lineage and the newest).
+    if (this.#current === cur && view.episode.episode_id === cur.info.episode_id) {
+      this.#observation = view;
+      this.#observationAsked = asked;
+    }
+    await this.#run(() => this.#applyRefresh(cur, view, intent));
   }
 
   /** #applyRefresh applies a background read, in order with the player's transitions; it never reads. */
@@ -821,21 +910,7 @@ export class Player {
     if (c && (c.episode_id !== this.#current?.info.episode_id || c.session_id !== this.#current.sessionId)) {
       // The profile played on in another tab: its current episode is ours now.
       this.#live = null;
-      this.#current = {
-        info: { episode_id: c.episode_id, podcast_id: "", title: c.title, podcast: c.podcast, image: c.image, description: null },
-        view: null,
-        url: null,
-        loaded: false,
-        position: c.position,
-        duration: c.duration,
-        claim: c.claim,
-        claimDeps: [],
-        sessionId: c.session_id,
-        lastPlayed: 0,
-        baseline: uuid(),
-        observed: c.observed ?? null,
-        listened: c.listened ?? 0,
-      };
+      this.#current = this.#restored(c, null);
       await this.#lastPlayedFrom(this.#current);
     } else if (!c) {
       this.#current = null;
@@ -979,7 +1054,7 @@ export class Player {
       session_id: c.sessionId,
       claim: c.claim,
       position: Math.round(position),
-      duration: Math.round(this.#d.media.duration || c.duration),
+      duration: Math.round((c.loaded && this.#d.media.duration) || c.duration),
       playing: this.#playing,
       title: c.info.title,
       podcast: c.info.podcast,
@@ -993,7 +1068,7 @@ export class Player {
   async #saveCurrent(): Promise<void> {
     const row = this.#currentRow(this.#current?.loaded ? this.#d.media.position : (this.#current?.position ?? 0));
     await updateLease(this.#d.db, this.#d.account, (l) => {
-      if (this.#ownsCurrent(l)) l.current = row;
+      if (this.#ownsCurrent(l) && (this.#fence !== null || l.current?.episode_id === row?.episode_id)) l.current = row;
     });
   }
 
@@ -1128,7 +1203,7 @@ export class Player {
     return this.#run(async () => {
       const c = this.#current;
       if (!c || this.#state.mode !== "here") return;
-      const d = this.#d.media.duration || c.duration;
+      const d = (c.loaded && this.#d.media.duration) || c.duration;
       const p = Math.max(0, d > 0 ? Math.min(position, d) : position);
       await this.#seekTo(c, p, known);
     }) as Promise<void>;
@@ -1271,15 +1346,15 @@ export class Player {
     }) as Promise<void>;
   }
 
-  /** fastForward seeks 30 s on; past the end it ends the episode, as Android's seekForward does. */
-  fastForward(): Promise<void> {
+  /** fastForward seeks forward (30 s by default); past the end it ends the episode, as Android's seekForward does. */
+  fastForward(interval = fastForwardMs): Promise<void> {
     this.#intent++;
     const known = this.#observation;
     return this.#run(async () => {
       const c = this.#current;
       if (!c || this.#state.mode !== "here") return;
-      const d = this.#d.media.duration || c.duration;
-      const p = (c.loaded ? this.#d.media.position : c.position) + fastForwardMs;
+      const d = (c.loaded && this.#d.media.duration) || c.duration;
+      const p = (c.loaded ? this.#d.media.position : c.position) + interval;
       if (d > 0 && p >= d) {
         await this.#finish(false);
         return;
@@ -1704,7 +1779,7 @@ export class Player {
     const cur = this.#current;
     if (!cur) return;
     const now = this.#now;
-    const duration = this.#d.media.duration || cur.duration;
+    const duration = (cur.loaded && this.#d.media.duration) || cur.duration;
     const live = this.#live;
     if (live && !live.sealed && (this.#playing || reason === "skipped")) {
       const playing = this.#playing;
@@ -1760,7 +1835,7 @@ export class Player {
     // Android chooses it before the removal too).
     const next = await this.#nextInQueue(cur);
     const now = this.#now;
-    const duration = this.#d.media.duration || cur.duration;
+    const duration = (cur.loaded && this.#d.media.duration) || cur.duration;
     const wasPlaying = this.#playing;
     this.#playing = false;
     if (!natural) this.#d.media.pause();
@@ -1817,22 +1892,7 @@ export class Player {
     // profile's own position stands until READY decides on a view of its lineage.
     const known = (await this.#accepted(view)) ? view : null;
     const local = known ? await this.#localPosition(known) : await this.#ownPosition(episodeId);
-    const cur: Current = {
-      info: infoOf(view),
-      view: known,
-      url,
-      loaded: false,
-      position: local.position,
-      duration: view.episode.duration_ms ?? 0,
-      claim: local.claim,
-      claimDeps: [],
-      sessionId: null,
-      lastPlayed: Math.max(known?.episode.last_played ?? 0, local.lastPlayed),
-      baseline: uuid(),
-      // The record this load read: decided on, unless our own pending claim kept the local position.
-      observed: known ? versionOf(known, local.settled) : null,
-      listened: known && local.settled ? known.episode.last_played : 0,
-    };
+    const cur = this.#selection(view, known, local);
     this.#current = cur;
     this.#live = null;
     this.#observation = null;
@@ -1848,6 +1908,26 @@ export class Player {
       return;
     }
     await this.#startSession(cur, true, known ? { view: known, asked, queue } : null);
+  }
+
+  /** A fresh selection and its position baseline, before any audio or queue action. */
+  #selection(view: EpisodeView, known: EpisodeView | null, local: { position: number; claim: string | null; lastPlayed: number; settled: boolean }): Current {
+    return {
+      info: infoOf(view),
+      view: known,
+      url: this.#urlOf(view),
+      loaded: false,
+      position: local.position,
+      duration: view.episode.duration_ms ?? 0,
+      claim: local.claim,
+      claimDeps: [],
+      sessionId: null,
+      lastPlayed: Math.max(known?.episode.last_played ?? 0, local.lastPlayed),
+      baseline: uuid(),
+      // The record this load read: decided on, unless our own pending claim kept the local position.
+      observed: known ? versionOf(known, local.settled) : null,
+      listened: known && local.settled ? known.episode.last_played : 0,
+    };
   }
 
   /** #ownPosition is where this profile's latest session of an episode stands, with no view to weigh it against (0 without one). */
@@ -1893,7 +1973,10 @@ export class Player {
     this.#playing = false;
     this.#d.media.unload();
     await updateLease(this.#d.db, this.#d.account, (l) => {
-      if (this.#ownsCurrent(l)) l.current = null;
+      if (this.#ownsCurrent(l)) {
+        if (l.current?.session_id) l.clearedSession = l.current.session_id;
+        l.current = null;
+      }
     });
     this.#show();
   }

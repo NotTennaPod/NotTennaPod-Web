@@ -3,6 +3,7 @@
 // from the latest save and appended to the fact journal in the same transaction that moves the
 // session's export watermark, so a save is exported exactly once whatever tab or page load exports
 // it.
+import type { LatestListening } from "../api/views.ts";
 import { req, tx, type EntryRow } from "../journal/db.ts";
 import { appendIn, journalStores, uuid, type FactBody } from "../journal/journal.ts";
 import type { EpisodeRef } from "../app/actions.ts";
@@ -36,6 +37,7 @@ export interface SessionRow {
   exported_at: number;
   ordinal: number; // of the last checkpoint or end
   last_op: string; // the session's latest fact
+  last_listen_op?: string; // last activity, retained across a passive end or finalization
   export_baselines: string[];
   claims: string[]; // the session's facts that may own the position (PROTOCOL §6.10)
   sealed: string | null; // the end's reason
@@ -58,6 +60,9 @@ export interface LeaseRow {
   fence: number;
   expires: number;
   current: CurrentRow | null;
+  /** Last settled account listen, retained when the player is cleared. */
+  followed?: LatestListening;
+  clearedSession?: string;
 }
 
 export interface CurrentRow {
@@ -175,6 +180,7 @@ export async function exportIn(t: IDBTransaction, row: SessionRow, page: string,
   row.ordinal++;
   row.last_op = entry.op_id;
   if (fresh) {
+    row.last_listen_op = entry.op_id;
     // A continuation's first export under a new baseline claims (PROTOCOL §6.10).
     if (!passive && row.last.baseline !== row.start_baseline && !row.export_baselines.includes(row.last.baseline)) row.claims.push(entry.op_id);
     if (!row.export_baselines.includes(row.last.baseline)) row.export_baselines.push(row.last.baseline);

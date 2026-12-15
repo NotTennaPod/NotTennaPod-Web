@@ -7,11 +7,14 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly retryAfter: number | undefined;
-  constructor(status: number, code: string, message: string, retryAfter?: number) {
+  /** body is the error's whole JSON body: members some errors add (`export` of `export_busy`, PROTOCOL §10.3). */
+  readonly body: Record<string, unknown>;
+  constructor(status: number, code: string, message: string, retryAfter?: number, body: Record<string, unknown> = {}) {
     super(message);
     this.status = status;
     this.code = code;
     this.retryAfter = retryAfter;
+    this.body = body;
   }
 }
 
@@ -26,9 +29,31 @@ export class Unreachable extends Error {}
 export class Unreadable extends Error {}
 
 let account: string | undefined;
+/** protocol is the sync protocol version the tab speaks to this server (PROTOCOL §10.2, §17.1): 1 until the server offers 2. */
+let protocol = 1;
 let generation = 0; // the tab's authentication generation (PROTOCOL §12)
 let onAccountChanged: () => void = () => location.reload();
 let onSignedOut: () => void = () => {};
+
+/** maxProtocol is the highest protocol version this client speaks. */
+export const maxProtocol = 2;
+
+/** protocolVersion is the protocol version every request now carries. */
+export function protocolVersion(): number {
+  return protocol;
+}
+
+/**
+ * negotiate reads the server's protocol range (`GET /v1/info`) and takes the
+ * highest version both speak: protocol 2 only once the server offers it, 1
+ * otherwise (a server that names no range speaks protocol 1).
+ */
+export async function negotiate(signal?: AbortSignal): Promise<number> {
+  const info = await get<{ protocol?: { min?: unknown; max?: unknown } }>("/v1/info", undefined, signal);
+  const max = info.protocol?.max;
+  protocol = typeof max === "number" && Number.isSafeInteger(max) && max >= 1 ? Math.min(maxProtocol, max) : 1;
+  return protocol;
+}
 
 /** useAccount fences every later request to the account (a tab shows one account). */
 export function useAccount(id: string | undefined): void {
@@ -88,33 +113,50 @@ export function requestStrict<T = Record<string, unknown>>(method: string, path:
 }
 
 async function send<T>(method: string, path: string, body: unknown, signal: AbortSignal | undefined, strict: boolean, keepalive = false): Promise<T> {
-  const started = generation;
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (account) headers["X-NotTennaPod-Account"] = account;
-  if (body !== undefined) headers["Content-Type"] = "application/json";
-  let res: Response;
+  const { res, started } = await exchange(method, path, { Accept: "application/json" }, body, signal, keepalive);
+  const data = await json(res, started, signal, strict);
+  answered(res, started, data);
+  return data as T;
+}
+
+/** json is an answer's JSON body, {} when it has none; a server failure without one is Unreachable. */
+async function json(res: Response, started: number, signal: AbortSignal | undefined, strict: boolean): Promise<Record<string, unknown>> {
   try {
-    res = await fetch(path, {
+    return (await res.json()) as Record<string, unknown>;
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    if (res.status >= 500 || res.status === 0) throw new Unreachable(`HTTP ${res.status}`);
+    if (strict && res.ok && generation === started) throw new Unreadable(`HTTP ${res.status}: ${String(e)}`);
+    return {};
+  }
+}
+
+/** exchange sends one request as the tab's (its account named) and returns the response, with the sign-in it was asked under. */
+async function exchange(method: string, path: string, headers: Record<string, string>, body: unknown, signal: AbortSignal | undefined, keepalive = false): Promise<{ res: Response; started: number }> {
+  const started = generation;
+  const h = { ...headers };
+  if (account) h["X-NotTennaPod-Account"] = account;
+  if (protocol >= 2) h["NotTennaPod-Protocol"] = String(protocol);
+  if (body !== undefined) h["Content-Type"] = "application/json";
+  try {
+    const res = await fetch(path, {
       method,
-      headers,
+      headers: h,
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "same-origin",
       cache: "no-store",
       signal,
       keepalive,
     });
+    return { res, started };
   } catch (e) {
     if (signal?.aborted) throw e;
     throw new Unreachable(String(e));
   }
-  let data: Record<string, unknown> = {};
-  try {
-    data = (await res.json()) as Record<string, unknown>;
-  } catch (e) {
-    if (signal?.aborted) throw e;
-    if (res.status >= 500 || res.status === 0) throw new Unreachable(`HTTP ${res.status}`);
-    if (strict && res.ok && generation === started) throw new Unreadable(`HTTP ${res.status}: ${String(e)}`);
-  }
+}
+
+/** answered checks an answer: one for another account or sign-in is discarded; a refusal throws ApiError (and a 401 or another account signing in does what it does everywhere). */
+function answered(res: Response, started: number, data: Record<string, unknown>): void {
   // An answer is used only by the account and sign-in it was asked for (PROTOCOL §12).
   if (generation !== started) throw new DOMException("The account changed.", "AbortError");
   if (!res.ok) {
@@ -123,9 +165,23 @@ async function send<T>(method: string, path: string, body: unknown, signal: Abor
     const retry = typeof data.retry_after === "number" ? data.retry_after : undefined;
     if (code === "account_changed") onAccountChanged();
     if (res.status === 401) onSignedOut();
-    throw new ApiError(res.status, code, message, retry);
+    throw new ApiError(res.status, code, message, retry, data);
   }
-  return data as T;
+}
+
+/**
+ * probe asks for the first byte of a file at path, to know it can be had now,
+ * and discards it: never more of the file is read. A refusal is answered as
+ * every request's is.
+ */
+export async function probe(path: string, signal?: AbortSignal): Promise<void> {
+  const { res, started } = await exchange("GET", path, { Range: "bytes=0-0" }, undefined, signal);
+  if (res.ok) {
+    await res.body?.cancel().catch(() => {});
+    answered(res, started, {});
+    return;
+  }
+  answered(res, started, await json(res, started, signal, false));
 }
 
 export const get = <T = Record<string, unknown>>(path: string, q?: Query, signal?: AbortSignal) =>

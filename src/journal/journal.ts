@@ -7,6 +7,9 @@
 import { req, tx, type AuthorRow, type EntryRow, type Fact, type InstallationRow, type Receipt, type Secret } from "./db.ts";
 import { canonical, utf8 } from "./jcs.ts";
 import { uuid as randomUUID } from "../util/random.ts";
+import { wp } from "../i18n.ts";
+import { describe } from "./changes.ts";
+import { addLog } from "./synclog.ts";
 
 /** maxFactBytes is the largest fact the server accepts (`max_framed_fact_bytes`, PROTOCOL §6.13), in canonical bytes. */
 export const maxFactBytes = 8 << 20;
@@ -238,6 +241,9 @@ export async function replaceEntry(db: IDBDatabase, account: string, old: EntryR
       const entry: EntryRow = { account_id: account, install_seq: cur.install_seq + i, install_id: cur.install_id, op_id: fact.op_id, fact, receipt: null, receipt_lineage: null, waiting: null, created_at: cur.created_at };
       if (i === 0 && cur.secrets?.length) entry.secrets = cur.secrets;
       if (cur.awaited) entry.awaited = true;
+      // The parts are the same change: they keep its consent and its place in a restore's merge.
+      if (cur.stale) entry.stale = cur.stale;
+      if (cur.resent) entry.resent = cur.resent;
       await req(journal.add(entry));
     }
     for (const e of later) {
@@ -305,6 +311,9 @@ export async function unsent(t: IDBTransaction, inst: InstallationRow, more: (fr
  * acknowledge stores receipts and advances the contiguous acknowledged
  * prefix. installId is the installation the request was sent under: a late
  * answer to a predecessor's request acknowledges nothing of its successor's.
+ * A change a restore's merge sent again (`resent`) that the server had already
+ * refused can't be recovered (PROTOCOL §17.14): it leaves the journal for the
+ * recovery's evidence, and the Synchronization log lists it.
  */
 export async function acknowledge(
   db: IDBDatabase,
@@ -312,8 +321,9 @@ export async function acknowledge(
   receipts: { install_seq: number; receipt: Receipt }[],
   lineage: { log_id: string; epoch: number },
   installId?: string,
+  now = Date.now(),
 ): Promise<InstallationRow> {
-  return tx(db, ["installations", "journal", "retained"], "readwrite", async (t) => {
+  return tx(db, ["installations", "journal", "retained", "log"], "readwrite", async (t) => {
     const journal = t.objectStore("journal");
     const insts = t.objectStore("installations");
     const inst = (await req(insts.get(account))) as InstallationRow;
@@ -342,6 +352,7 @@ export async function acknowledge(
       }
       return inst;
     }
+    const lost: EntryRow[] = [];
     for (const r of receipts) {
       const e = (await req(journal.get([account, r.install_seq]))) as EntryRow | undefined;
       if (!e || e.install_id !== inst.install_id || e.op_id !== r.receipt.op_id) continue;
@@ -349,18 +360,117 @@ export async function acknowledge(
       e.receipt_lineage = lineage;
       e.waiting = null;
       delete e.framing;
+      // A refusal only: a late change the server admits without effect (`not_applied`) was recovered.
+      if (e.resent && e.receipt.outcome === "rejected" && refusal(e.receipt)) {
+        await req(journal.delete([account, e.install_seq]));
+        await req(t.objectStore("retained").put({ ...e, recovery: { status: refusedBefore, logged: true } }));
+        lost.push(e);
+        continue;
+      }
       await req(journal.put(e)); // secrets stay until the entry is retired (recovery may need them)
     }
-    // The acknowledged prefix: every slot up to it has a receipt (or was retired).
-    let acked = inst.acked_install_seq;
-    while (acked + 1 < inst.next_install_seq) {
-      const e = (await req(journal.get([account, acked + 1]))) as EntryRow | undefined;
-      if (e && !e.receipt) break;
-      acked++;
+    if (lost.length) {
+      await addLog(t, { account_id: account, time: now, kind: "lost", text: wp("refused_before", lost.length), items: lost.map((e) => describe(e.fact)), lost: lost.length });
     }
-    inst.acked_install_seq = acked;
+    await advanceAcked(journal, inst);
     await req(insts.put(inst));
     return inst;
+  });
+}
+
+/**
+ * refusedBefore is the recovery status of a change the restored server had
+ * already refused (PROTOCOL §17.14): it can't be recovered, and is kept as evidence.
+ */
+export const refusedBefore = "rejected";
+
+/**
+ * advanceAcked moves the installation's acknowledged prefix over every slot
+ * with a receipt (or retired), in t's journal store (the caller puts inst).
+ */
+export async function advanceAcked(journal: IDBObjectStore, inst: InstallationRow): Promise<void> {
+  let acked = inst.acked_install_seq;
+  while (acked + 1 < inst.next_install_seq) {
+    const e = (await req(journal.get([inst.account_id, acked + 1]))) as EntryRow | undefined;
+    if (e && !e.receipt) break;
+    acked++;
+  }
+  inst.acked_install_seq = acked;
+}
+
+/**
+ * requeue sends changes a restore's merge can't rejoin at their place again
+ * as late changes (PROTOCOL §17.14): the same facts (IDs and content), kept
+ * aside for recovery, in new slots of the installation with `merge` consent.
+ * They go before what is unsent (which may depend on them), after those put
+ * back before, each of the others one slot later per change put back, none of
+ * them sent yet: nothing is sent past an unsent slot. It returns how many it
+ * put back (none already gone, which another tab put back).
+ */
+export async function requeue(db: IDBDatabase, account: string, moved: EntryRow[], recoveryId: string): Promise<number> {
+  return tx(db, ["installations", "journal", "retained"], "readwrite", async (t) => {
+    const insts = t.objectStore("installations");
+    const journal = t.objectStore("journal");
+    const retained = t.objectStore("retained");
+    const inst = (await req(insts.get(account))) as InstallationRow | undefined;
+    if (!inst) return 0;
+    const back: EntryRow[] = [];
+    for (const e of moved) {
+      const key = [e.account_id, e.install_id, e.install_seq];
+      const row = (await req(retained.get(key))) as EntryRow | undefined;
+      if (!row) continue;
+      await req(retained.delete(key));
+      back.push(row);
+    }
+    if (back.length === 0) return 0;
+    // After the changes put back before (in receipt order, as recovery puts them back), before the rest.
+    const above = (await req(journal.getAll(IDBKeyRange.bound([account, inst.acked_install_seq + 1], [account, Number.MAX_SAFE_INTEGER])))) as EntryRow[];
+    const ahead = above.findIndex((e) => !e.resent || e.receipt);
+    const later = ahead < 0 ? [] : above.slice(ahead);
+    const from = inst.acked_install_seq + 1 + (ahead < 0 ? above.length : ahead);
+    for (const e of later) await req(journal.delete([account, e.install_seq]));
+    for (const [i, e] of back.entries()) {
+      const entry: EntryRow = { account_id: account, install_seq: from + i, install_id: inst.install_id, op_id: e.op_id, fact: e.fact, receipt: null, receipt_lineage: null, waiting: null, stale: "merge", resent: recoveryId, created_at: e.created_at };
+      if (e.secrets?.length) entry.secrets = e.secrets;
+      if (e.awaited) entry.awaited = true;
+      await req(journal.add(entry));
+    }
+    for (const e of later) {
+      const { framing: _, ...moved } = e; // a new slot is a new framing transaction
+      await req(journal.add({ ...moved, install_seq: e.install_seq + back.length, waiting: null }));
+    }
+    inst.next_install_seq += back.length;
+    await req(insts.put(inst));
+    return back.length;
+  });
+}
+
+/**
+ * AckState is the installation's acknowledged prefix as a wait for it reads
+ * the journal: the installation row, and of its entries above the prefix up
+ * to `mark`, whether one waits for a dependency and how many framed parts
+ * the server holds for them.
+ */
+export interface AckState {
+  inst: InstallationRow;
+  waiting: boolean;
+  parts: number;
+}
+
+/** ackState reads the AckState of installId up to mark in one transaction. */
+export async function ackState(db: IDBDatabase, account: string, installId: string, mark: number): Promise<AckState> {
+  return tx(db, ["installations", "journal"], "readonly", async (t) => {
+    const inst = (await req(t.objectStore("installations").get(account))) as InstallationRow | undefined;
+    if (!inst) throw new Error("journal: no installation");
+    const out: AckState = { inst, waiting: false, parts: 0 };
+    if (inst.install_id !== installId || inst.acked_install_seq >= mark) return out;
+    const range = IDBKeyRange.bound([account, inst.acked_install_seq + 1], [account, mark]);
+    for (const e of (await req(t.objectStore("journal").getAll(range))) as EntryRow[]) {
+      if (e.install_id !== installId || e.receipt) continue;
+      if (e.waiting) out.waiting = true;
+      out.parts += e.framing?.present.length ?? 0;
+    }
+    return out;
   });
 }
 
@@ -378,9 +488,13 @@ export async function markWaiting(db: IDBDatabase, account: string, installSeq: 
 /** outcomeKeepMs bounds how long a refusal waits for a tab that made it and closed before showing it. */
 export const outcomeKeepMs = 24 * 3600_000;
 
-/** refusal tells whether a receipt refused the action: the tab that made it says so (PROTOCOL §12). */
+/**
+ * refusal tells whether a receipt refused the action: the tab that made it
+ * says so (PROTOCOL §12). A change discarded by Use the server's library is
+ * not one: the person chose it (PROTOCOL §17.7).
+ */
 export function refusal(r: Receipt | null): boolean {
-  return r?.outcome === "not_applied" || r?.outcome === "rejected";
+  return (r?.outcome === "not_applied" || r?.outcome === "rejected") && r.reason !== "discarded";
 }
 
 /** keptForOutcome tells whether an acknowledged entry stays for the tab that made it: a refusal it awaits and has not shown, for a day at most. */

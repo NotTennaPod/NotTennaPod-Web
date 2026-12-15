@@ -73,18 +73,19 @@ const clamp01 = (n: number) => Math.min(1, Math.max(0, n));
  * draws it: the track split at each chapter's start, the played part in the
  * accent colour, and the current chapter's segment raised while it is dragged
  * (on Android also for a second after a step that changes chapter: here after
- * a keyboard step). With card, the chapter title and time at the drag
- * position show above it, as cardViewSeek does; the keyboard's steps show it
- * for a second. Screen readers hear the chapter with the position.
+ * a keyboard step). The card shows the chapter title and time while dragging,
+ * for a second after a key step, or at the mouse pointer. Hover never changes
+ * the played track or the position and chapter a screen reader hears.
  */
-function SeekBar({ s, player, chapters, drag, setDrag, card }: {
+function SeekBar({ s, player, chapters, drag, setDrag }: {
   s: PlayerState;
   player: Player;
   chapters: Chapter[];
   drag: number | null;
   setDrag: (v: number | null) => void;
-  card?: boolean;
 }) {
+  const track = useRef<HTMLDivElement>(null);
+  const [hover, setHover] = useState<number | null>(null);
   const [stepped, setStepped] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -106,10 +107,12 @@ function SeekBar({ s, player, chapters, drag, setDrag, card }: {
     ));
   const played = s.duration > 0 ? clamp01(position / s.duration) : 0;
   const shown = drag !== null || stepped;
+  const preview = hover === null ? position : hover * s.duration;
+  const previewTitle = hover === null ? title : chapters[afterPosition(chapters, preview)]?.title;
   const valueText = w("position", localized(position));
   return (
     <div class={`seek-bar${marked && shown ? " raised" : ""}`}>
-      <div class="seek-track" aria-hidden="true">
+      <div ref={track} class="seek-track" aria-hidden="true">
         <div class="seek-layer">{segments()}</div>
         <div class="seek-layer played" style={{ clipPath: `inset(0 ${(1 - played) * 100}% 0 0)` }}>
           {segments()}
@@ -124,6 +127,13 @@ function SeekBar({ s, player, chapters, drag, setDrag, card }: {
         disabled={!(s.duration > 0)}
         aria-label={w("position_bar")}
         aria-valuetext={title ? `${valueText}, ${title}` : valueText}
+        onPointerMove={(ev) => {
+          if (ev.pointerType !== "mouse" || ev.buttons || !track.current || !(s.duration > 0)) return;
+          const { left, width } = track.current.getBoundingClientRect();
+          if (width > 0) setHover(clamp01((ev.clientX - left) / width));
+        }}
+        onPointerDown={() => setHover(null)}
+        onPointerLeave={() => setHover(null)}
         onInput={(ev) => setDrag(Number((ev.target as HTMLInputElement).value))}
         onChange={(ev) => {
           const v = Number((ev.target as HTMLInputElement).value);
@@ -132,15 +142,16 @@ function SeekBar({ s, player, chapters, drag, setDrag, card }: {
         }}
         onKeyDown={(ev) => {
           if (!/^(Arrow|Page|Home$|End$)/.test(ev.key)) return;
+          setHover(null);
           setStepped(true);
           clearTimeout(timer.current);
           timer.current = setTimeout(() => setStepped(false), 1000);
         }}
       />
-      {card && shown && (
-        <div class="seek-card" aria-hidden="true">
-          {title && <span dir="auto">{title}</span>}
-          <span>{durationLong(position)}</span>
+      {(shown || hover !== null) && (
+        <div class="seek-card" aria-hidden="true" style={hover === null ? undefined : { "--point": `${hover * 100}%` }}>
+          {previewTitle && <span dir="auto">{previewTitle}</span>}
+          <span>{durationLong(preview)}</span>
         </div>
       )}
     </div>
@@ -354,7 +365,7 @@ function PlayerScreen({ player, s, chapters, refreshChapters, onClose }: {
         </div>
       </div>
       <div class="player-controls" dir="ltr">
-        <SeekBar s={s} player={player} chapters={chapters} drag={drag} setDrag={setDrag} card />
+        <SeekBar s={s} player={player} chapters={chapters} drag={drag} setDrag={setDrag} />
         <div class="player-times">
           <span class="player-elapsed" aria-label={w("position", localized(position))}>
             {durationLong(position)}

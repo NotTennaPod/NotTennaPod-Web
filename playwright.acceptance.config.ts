@@ -7,10 +7,11 @@ export default defineConfig({
   testDir: "e2e/acceptance",
   testMatch: /actor\.spec\.ts$/,
   globalSetup: "./e2e/support/build.ts",
-  timeout: 0, // no time limit on a test; each wait has its own
+  globalTimeout: 90_000,
+  timeout: 0, // each wait has its own deadline
   expect: { timeout: 30_000 },
   fullyParallel: false,
-  workers: 1,
+  workers: 3, // only one serial file, so a single worker runs the actor
   forbidOnly: true,
   reporter: [["list"]],
   outputDir: ".work/acceptance-results",

@@ -2837,3 +2837,149 @@ test("a background read of the episode that fails is tried again with backoff un
   off();
   w.reads.episode = episode;
 });
+
+function latest(w: World, episode: EpisodeRow, position: number, time: number) {
+  const claim = crypto.randomUUID();
+  w.write(episode.episode_id, { claim, position, lastPlayed: time });
+  episode.records.last_played = { value: { time }, provenance: [claim] };
+  episode.records.position!.provenance = [claim];
+  w.reads.summary = async () => ({
+    head: w.head, policies: { queue: w.policy, new_episodes_action: "inbox" },
+    latest_listening: { episode_id: episode.episode_id, last_played: time },
+  }) as unknown as Summary;
+}
+
+test("last listen fills an empty bar, follows an alternating device and never plays by itself", async () => {
+  const w = await new World().init();
+  const a = w.episode(1), b = w.episode(2);
+  latest(w, a, 80_000, w.clock);
+  const tab = await w.page();
+  await tab.player.refresh();
+  assert.equal(tab.player.state.episode?.episode_id, a.episode_id);
+  assert.equal(tab.player.state.position, 80_000);
+  assert.equal(tab.media.url, null);
+  const other = await w.page();
+  latest(w, b, 44_000, ++w.clock);
+  await tab.player.refresh();
+  await other.player.refresh();
+  assert.equal(other.player.state.episode?.episode_id, b.episode_id);
+  assert.equal(other.media.url, null);
+  other.player.dispose();
+  assert.equal(tab.player.state.episode?.episode_id, b.episode_id);
+  assert.equal(tab.player.state.position, 44_000);
+  assert.equal(tab.player.state.duration, b.duration_ms);
+  assert.equal(tab.media.paused, true);
+  assert.deepEqual(await w.facts(), []);
+  await tab.player.seek(46_000);
+  tab.player.dispose();
+  const again = await w.page(tab.tab);
+  await again.player.refresh();
+  assert.equal(again.player.state.position, 46_000);
+  assert.equal(again.media.url, null);
+  latest(w, a, 99_000, ++w.clock);
+  await again.player.refresh();
+  assert.deepEqual(await w.facts(), []);
+  await again.player.play();
+  assert.equal(again.media.position, 99_000);
+  assert.equal(again.media.paused, false);
+});
+
+test("last listen never interrupts audio or replaces an offline pause before the view covers it", async () => {
+  const w = await new World().init();
+  const a = w.episode(1), b = w.episode(2);
+  const tab = await w.page();
+  await tab.player.play(a);
+  await w.listen(tab, 5_000);
+  await w.acknowledgeAll();
+  latest(w, b, 33_000, w.clock + 100);
+  await tab.player.refresh();
+  assert.equal(tab.media.paused, false);
+  assert.equal(tab.player.state.episode?.episode_id, a.episode_id);
+  await tab.player.pause();
+  await tab.player.refresh();
+  assert.equal(tab.player.state.episode?.episode_id, a.episode_id);
+  await w.acknowledgeAll();
+  const before = await w.facts();
+  await tab.player.refresh();
+  assert.equal(tab.player.state.episode?.episode_id, b.episode_id);
+  assert.equal(tab.player.state.position, 33_000);
+  assert.equal(tab.media.paused, true);
+  assert.deepEqual(await w.facts(), before);
+  await tab.player.play();
+  assert.equal(tab.media.position, 33_000);
+  assert.equal(of(await w.facts(), "session.finalize").length, 0);
+});
+
+test("last listen respects a reset, completion, missing media and older snapshots, but a new play at zero shows", async () => {
+  const w = await new World().init();
+  const a = w.episode(1), b = w.episode(2), missing = w.episode(3, { media: false });
+  const tab = await w.page();
+  latest(w, a, 90_000, w.clock);
+  await tab.player.refresh();
+  for (const row of [missing, b, b]) {
+    latest(w, row, row === missing ? 123 : 0, ++w.clock);
+    row.records.position!.provenance = [crypto.randomUUID()];
+    if (row.play_state !== "played") row.records.position!.value.claim_id = row.records.position!.provenance[0];
+    await tab.player.refresh();
+    assert.equal(tab.player.state.episode?.episode_id, a.episode_id);
+    if (row === b) b.play_state = "played";
+  }
+  latest(w, b, 0, ++w.clock);
+  await tab.player.refresh();
+  assert.equal(tab.player.state.episode?.episode_id, b.episode_id);
+  latest(w, a, 21_000, w.clock - 2);
+  await tab.player.refresh();
+  assert.equal(tab.player.state.episode?.episode_id, b.episode_id);
+  assert.deepEqual(await w.facts(), []);
+});
+
+test("last listen cannot take a playing tab's lease or redirect Play while a read is late", async () => {
+  const w = await new World().init();
+  const a = w.episode(1), b = w.episode(2);
+  const tab = await w.page();
+  latest(w, a, 26_000, w.clock);
+  await tab.player.refresh();
+  assert.equal(tab.player.state.episode?.episode_id, a.episode_id);
+  latest(w, b, 47_000, ++w.clock);
+  const read = w.reads.episode;
+  const started = deferred<void>(), release = deferred<void>();
+  w.reads.episode = async (id) => {
+    const view = await read(id);
+    if (id === b.episode_id) {
+      started.resolve();
+      await release.promise;
+    }
+    return view;
+  };
+  const late = tab.player.refresh();
+  await started.promise;
+  await tab.player.play();
+  release.resolve();
+  await late;
+  const other = await w.page();
+  await other.player.refresh();
+  assert.equal(other.player.state.mode, "elsewhere");
+  assert.equal(tab.player.state.episode?.episode_id, a.episode_id);
+  assert.equal(tab.media.paused, false);
+  assert.equal(tab.media.position, 26_000 - 800, "the normal rewind on the episode the person chose");
+  assert.equal((await getLease(w.db, w.account)).current?.episode_id, a.episode_id);
+});
+
+test("last listen does not reopen a skipped episode on its own pause echo", async () => {
+  const w = await new World().init();
+  const a = w.episode(1, { queued: true }), b = w.episode(2);
+  const tab = await w.page();
+  await tab.player.play(a);
+  await w.listen(tab, 5_000);
+  await tab.player.pause();
+  const pause = of(await w.facts(), "session.checkpoint").at(-1)!;
+  await tab.player.skip();
+  await w.acknowledgeAll();
+  latest(w, a, 5_000, w.clock);
+  a.records.last_played!.provenance = [pause.op_id];
+  await tab.player.refresh();
+  assert.ok(!tab.player.state.episode?.episode_id);
+  latest(w, b, 30_000, ++w.clock);
+  await tab.player.refresh();
+  assert.equal(tab.player.state.episode?.episode_id, b.episode_id);
+});

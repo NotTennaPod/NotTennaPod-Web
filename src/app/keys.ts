@@ -1,14 +1,16 @@
 // Android's hardware keyboard shortcuts (MainActivity.onKeyUp, and T and B in
 // the episode lists, the podcast's list and the queue), with Space for play and
-// pause as Android's video player has it. Keys typed into a field are the
+// pause and horizontal arrows for ten-second jumps. Keys typed into a field are the
 // field's; keys with Ctrl, Alt or Command are the browser's.
 
 /** KeyAction is what a key does in the app. */
-export type KeyAction = "toggle" | "rewind" | "fast_forward" | "volume_up" | "volume_down" | "mute" | "top" | "bottom";
+export type KeyAction = "toggle" | "rewind" | "forward_ten" | "fast_forward" | "volume_up" | "volume_down" | "mute" | "top" | "bottom";
 
 const actions: Record<string, KeyAction> = {
   p: "toggle",
   " ": "toggle",
+  ArrowLeft: "rewind",
+  ArrowRight: "forward_ten",
   j: "rewind",
   a: "rewind",
   ",": "rewind",
@@ -41,9 +43,15 @@ function typing(el: Element): boolean {
 export function keyAction(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey" | "metaKey" | "target">, screen: string): KeyAction | null {
   if (e.ctrlKey || e.altKey || e.metaKey) return null;
   const target = e.target instanceof Element ? e.target : null;
-  if (target && typing(target)) return null;
   const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
   if (!action) return null;
+  if (target && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    // The full player is a screen presented as a dialog. Its own dialogs
+    // and menus, like those elsewhere in the app, keep their arrows.
+    if (target.closest("dialog, [role=dialog]:not(.player-screen), [role=alertdialog], [role=menu], [role^=menuitem], [role=tablist], [role=tab], [role=slider]")) return null;
+    if (target.matches(".seek-bar input")) return action;
+  }
+  if (target && typing(target)) return null;
   if (e.key === " " && target && interactive(target)) return null;
   if ((action === "top" || action === "bottom") && !listScreens.has(screen)) return null;
   return action;

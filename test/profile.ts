@@ -1,5 +1,6 @@
 // The set-up the journal, push and sync tests share: a server cursor, a
-// browser profile's registered installation, and a tab's Sync on it.
+// browser profile's registered installation, a tab's Sync on it, and the
+// BroadcastChannel between a test's tabs.
 import type { AuthorRow, InstallationRow } from "../src/journal/db.ts";
 import { installation, updateInstallation } from "../src/journal/journal.ts";
 import type { Sync } from "../src/app/sync.ts";
@@ -37,4 +38,21 @@ export async function tabSync(db: IDBDatabase, account: string, author: AuthorRo
   // Imported when a tab is made: a test sets the page's globals (BroadcastChannel, EventSource) first.
   const { Sync } = await import("../src/app/sync.ts");
   return new Sync({ db, account: { account_id: account, namespace: "n", username: "u", is_admin: false }, author, installation: await installation(db, account) } as never, opts);
+}
+
+/** FakeChannel is BroadcastChannel between the tabs of one test. */
+export class FakeChannel extends EventTarget {
+  static open = new Set<FakeChannel>();
+  readonly name: string;
+  constructor(name: string) {
+    super();
+    this.name = name;
+    FakeChannel.open.add(this);
+  }
+  postMessage(data: unknown) {
+    for (const c of FakeChannel.open) if (c !== this && c.name === this.name) queueMicrotask(() => c.dispatchEvent(new MessageEvent("message", { data })));
+  }
+  close() {
+    FakeChannel.open.delete(this);
+  }
 }

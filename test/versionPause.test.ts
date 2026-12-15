@@ -6,6 +6,7 @@
 import "fake-indexeddb/auto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { ManualClock } from "./clock.ts";
 import { openDB } from "../src/journal/db.ts";
 import { entries, installation, newAuthor } from "../src/journal/journal.ts";
 import { cursor as cursorAt, lineage, registered, tabSync } from "./profile.ts";
@@ -107,4 +108,51 @@ test("a push paused by a server too old for its facts resumes once the server is
   stop();
   b.schedule(0);
   await until(() => b.pending.get() === 0, "the other page load settles");
+});
+
+test("heartbeats and hints keep the stream alive without reloading, silence forces a fresh read and a new stream", async () => {
+  const clock = new ManualClock();
+  const db = await openDB(indexedDB, "event-stream");
+  const account = crypto.randomUUID();
+  await registered(db, account, { cursor, lineage });
+  const tab = await tabSync(db, account, await newAuthor(db, account), { clock });
+  const stop = tab.start();
+  const stream = FakeEventSource.last!;
+  stream.dispatchEvent(new Event("open"));
+  const before = tab.revalidate.get();
+  await clock.advance(40_000);
+  stream.dispatchEvent(new MessageEvent("heartbeat", { data: "{}" }));
+  await clock.advance(40_000);
+  stream.dispatchEvent(new MessageEvent("changed", { data: JSON.stringify({ ...lineage, seq: 2 }) }));
+  await clock.advance(40_000);
+  assert.equal(tab.known.get()?.seq, 2);
+  assert.equal(tab.revalidate.get(), before);
+  assert.equal(stream.readyState, 1);
+  await clock.advance(30_000);
+  assert.equal(stream.readyState, FakeEventSource.CLOSED);
+  assert.notEqual(FakeEventSource.last, stream);
+  assert.ok(tab.revalidate.get() > before, "views can catch up even if the next stream has not opened");
+  stop();
+  const last = FakeEventSource.last;
+  await clock.advance(90_000);
+  assert.equal(FakeEventSource.last, last, "stopping the tab ends reconnects");
+  db.close();
+});
+
+test("a hidden tab revalidates on return even without a hint or focus", async () => {
+  const db = await openDB(indexedDB, "tab-visible");
+  const account = crypto.randomUUID();
+  await registered(db, account, { cursor, lineage });
+  const tab = await tabSync(db, account, await newAuthor(db, account), { clock: new ManualClock() });
+  const stop = tab.start();
+  const change = (visibilityState: DocumentVisibilityState) => {
+    Object.assign(document, { visibilityState });
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  change("hidden");
+  const before = tab.revalidate.get();
+  change("visible");
+  stop();
+  db.close();
+  assert.ok(tab.revalidate.get() > before);
 });

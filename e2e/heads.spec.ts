@@ -552,50 +552,40 @@ for (const start of ["top", "end"] as const) {
   });
 }
 
-for (const slow of [false, true]) {
-  test(`${slow ? "with each list answer 300 ms late, " : ""}rows far above during a selection, nothing changed, come in one read; End during a selection after the phone's change goes to the end once the selection ends`, async () => {
-    // The late twin runs in FULL (`npm run full` sets NTP_FULL); the answers that come after the selection ends are
-    // forced, per change, in test/listWindow.test.ts.
-    test.skip(slow && !process.env.NTP_FULL, "FULL only (NTP_FULL=1)");
-    const lists = (u: URL) => u.pathname.endsWith("/episodes");
-    if (slow) await page.route(lists, (r) => void setTimeout(() => void r.continue().catch(() => {}), 300));
-    try {
-      const id = await windowAt(page, 950);
-      await select(page, id);
-      const reads = listReads(page);
-      // Up into the spacer above, to about row 300: one read of the server's window, the selection's view.
-      await page.evaluate(() => {
-        const spacer = document.querySelector(".list-spacer")!.getBoundingClientRect();
-        const first = document.querySelector("li.episode .episode-title")!.textContent!;
-        const lo = 4999 - Number(first.replace("Long Show episode ", ""));
-        window.scrollTo(0, scrollY + spacer.top + (spacer.height / lo) * 300 + 1);
-      });
-      // Rows on screen there (-1: none yet; the network may be slow).
-      await expect.poll(async () => Math.abs((await indexOnScreen(page)) - 300), { timeout: 15_000, message: "the rows at that place" }).toBeLessThanOrEqual(3);
-      expect(reads.urls.length, reads.urls.join("\n")).toBe(1);
-      expect(new URL(reads.urls[0]!).searchParams.get("anchor_index"), "the server's window at the screen's index").toBe("300");
-      await expect(page.locator(".toolbar.action-mode")).toBeVisible();
-      // The phone changes an episode; End during the selection waits, then goes to the end when it ends.
-      await phoneFavorite(await idAt(page, 310));
-      reads.urls.length = 0;
-      const at = await indexOnScreen(page);
-      // End's answer is in before the selection ends (a slow network's answer would otherwise come after it).
-      const answered = page.waitForResponse((r) => new URL(r.url()).searchParams.get("anchor_index") === String(count - 1), { timeout: 15_000 });
-      await page.keyboard.press("End");
-      await answered;
-      await page.waitForLoadState("networkidle");
-      expect(reads.urls.filter((u) => new URL(u).searchParams.get("anchor_index") === String(count - 1)).length).toBe(1);
-      expect(await indexOnScreen(page), "the list holds still during the selection").toBe(at);
-      await page.keyboard.press("Escape");
-      await expect(page.locator(".toolbar.action-mode")).toHaveCount(0);
-      await expect(page.locator(".episode-title", { hasText: /^Long Show episode 0$/ })).toBeInViewport({ timeout: 20_000 });
-      expect(reads.urls.filter((u) => new URL(u).searchParams.get("anchor_index") === String(count - 1)).length, "one read during the selection, one after").toBe(2);
-      reads.off();
-    } finally {
-      if (slow) await page.unroute(lists);
-    }
+// test/listWindow.test.ts also delivers End's answer after the selection has ended.
+test("rows far above during a selection, nothing changed, come in one read; End during a selection after the phone's change goes to the end once the selection ends", async () => {
+  const id = await windowAt(page, 950);
+  await select(page, id);
+  const reads = listReads(page);
+  // Up into the spacer above, to about row 300: one read of the server's window, the selection's view.
+  await page.evaluate(() => {
+    const spacer = document.querySelector(".list-spacer")!.getBoundingClientRect();
+    const first = document.querySelector("li.episode .episode-title")!.textContent!;
+    const lo = 4999 - Number(first.replace("Long Show episode ", ""));
+    window.scrollTo(0, scrollY + spacer.top + (spacer.height / lo) * 300 + 1);
   });
-}
+  // Rows on screen there (-1: none yet; the network may be slow).
+  await expect.poll(async () => Math.abs((await indexOnScreen(page)) - 300), { timeout: 15_000, message: "the rows at that place" }).toBeLessThanOrEqual(3);
+  expect(reads.urls.length, reads.urls.join("\n")).toBe(1);
+  expect(new URL(reads.urls[0]!).searchParams.get("anchor_index"), "the server's window at the screen's index").toBe("300");
+  await expect(page.locator(".toolbar.action-mode")).toBeVisible();
+  // The phone changes an episode; End during the selection waits, then goes to the end when it ends.
+  await phoneFavorite(await idAt(page, 310));
+  reads.urls.length = 0;
+  const at = await indexOnScreen(page);
+  // End's answer is in before the selection ends (a slow network's answer would otherwise come after it).
+  const answered = page.waitForResponse((r) => new URL(r.url()).searchParams.get("anchor_index") === String(count - 1), { timeout: 15_000 });
+  await page.keyboard.press("End");
+  await answered;
+  await page.waitForLoadState("networkidle");
+  expect(reads.urls.filter((u) => new URL(u).searchParams.get("anchor_index") === String(count - 1)).length).toBe(1);
+  expect(await indexOnScreen(page), "the list holds still during the selection").toBe(at);
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".toolbar.action-mode")).toHaveCount(0);
+  await expect(page.locator(".episode-title", { hasText: /^Long Show episode 0$/ })).toBeInViewport({ timeout: 20_000 });
+  expect(reads.urls.filter((u) => new URL(u).searchParams.get("anchor_index") === String(count - 1)).length, "one read during the selection, one after").toBe(2);
+  reads.off();
+});
 
 for (const after of ["stays", "scrolls on"] as const) {
   test(`End on a blank spacer below during a selection after the phone's change, and the person ${after}: ${after === "stays" ? "the list goes to the end when the selection ends" : "the list stays where the person is"}`, async () => {

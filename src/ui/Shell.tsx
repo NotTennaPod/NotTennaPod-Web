@@ -3,7 +3,7 @@
 // when the server is unreachable, and Android-style snackbars.
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { t, w, type StringKey } from "../i18n.ts";
+import { t, w, wp, type StringKey } from "../i18n.ts";
 import type { Counters } from "../api/views.ts";
 import { useSync } from "../app/context.ts";
 import { linkProps, pathOf, type Route } from "../app/router.ts";
@@ -17,6 +17,11 @@ import { changeVolume, playerOf } from "../player/instance.ts";
 import { keyAction } from "../app/keys.ts";
 import { reportFailuresTo, track, workingValue } from "./progress.ts";
 import { failure } from "./feedStatus.ts";
+import { unseenLost } from "../journal/synclog.ts";
+import { get } from "../api/http.ts";
+import type { ImportRow } from "../app/importMachine.ts";
+import type { Sync } from "../app/sync.ts";
+import { formatAbbrev } from "./format.ts";
 
 interface NavItem {
   route: Route["name"];
@@ -48,6 +53,13 @@ export function Shell({ route, children }: { route: Route; children: ComponentCh
   const late = useValue(sync.late);
   const notices = useValue(sync.notices);
   const working = useValue(workingValue);
+  const replaced = useReplaced(sync);
+  // Changes a restore's merge couldn't recover, in log lines not seen yet: a short note that blocks nothing (PROTOCOL §17.14).
+  const logChanged = useValue(sync.log);
+  const [lost, setLost] = useState(0);
+  useEffect(() => {
+    unseenLost(sync.session.db, sync.account).then(setLost, () => {});
+  }, [sync, logChanged]);
   useEffect(() => reportFailuresTo((text) => sync.notify(text)), [sync]);
   const [open, setOpen] = useState(false);
   const { counters, podcasts } = useDrawer(open);
@@ -57,10 +69,11 @@ export function Shell({ route, children }: { route: Route; children: ComponentCh
   useEffect(() => {
     let volumeNotice: number | undefined;
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.repeat) return;
+      if (e.defaultPrevented) return;
       const action = keyAction(e, screen.current);
       if (!action) return;
       e.preventDefault();
+      if (e.repeat) return; // A held arrow must not fall through to the slider's native step.
       const player = playerOf(sync);
       switch (action) {
         case "toggle":
@@ -68,6 +81,9 @@ export function Shell({ route, children }: { route: Route; children: ComponentCh
           break;
         case "rewind":
           void player?.rewind();
+          break;
+        case "forward_ten":
+          void player?.fastForward(10_000);
           break;
         case "fast_forward":
           void player?.fastForward();
@@ -163,6 +179,16 @@ export function Shell({ route, children }: { route: Route; children: ComponentCh
             {w("changes_too_large")}
           </div>
         )}
+        {replaced !== undefined && (
+          <div class="banner" role="status" dir="auto">
+            {w("replaced_notice", formatAbbrev(replaced))}
+          </div>
+        )}
+        {lost > 0 && route.name !== "settings" && (
+          <div class="banner" role="status">
+            <a {...linkProps("/settings#sync-log")}>{w("not_recovered_note", wp("changes", lost))}</a>
+          </div>
+        )}
         {children}
       </div>
       <PlayerBar />
@@ -187,6 +213,34 @@ export function Shell({ route, children }: { route: Route; children: ComponentCh
       </div>
     </div>
   );
+}
+
+/**
+ * useReplaced is when the library on the server was replaced (PROTOCOL
+ * §17.16), once the server's head names another library than the one this
+ * browser showed before this page load and the account's import is the
+ * replace that published it; undefined otherwise.
+ */
+function useReplaced(sync: Sync): number | undefined {
+  const known = useValue(sync.known);
+  const before = sync.session.installation.lineage;
+  const other = !!known && !!before && known.log_id !== before.log_id;
+  const [when, setWhen] = useState<number>();
+  useEffect(() => {
+    if (!other) return;
+    let live = true;
+    get<{ import: ImportRow | null }>("/v1/import").then(
+      (r) => {
+        const im = r.import;
+        if (live && im?.replace && im.status === "published" && im.updated_at) setWhen(im.updated_at);
+      },
+      () => {}, // the notice is not shown; the new library is
+    );
+    return () => {
+      live = false;
+    };
+  }, [other]);
+  return when;
 }
 
 /** The toolbar's menu icon (AppCompat's, which Android's drawer toggle shows). */

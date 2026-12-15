@@ -11,8 +11,6 @@ import { serverRepo } from "./support/build.ts";
 import { startFeeds, startServer, type Feeds, type RunningServer } from "./support/server.ts";
 import { notNow } from "./support/offer.ts";
 
-test.describe.configure({ mode: "serial" });
-
 let server: RunningServer;
 let feeds: Feeds;
 let context: BrowserContext;
@@ -27,6 +25,20 @@ test.beforeAll(async ({ browser }) => {
   context = await browser.newContext();
   context.on("response", (r) => void watchPush(r));
   page = await context.newPage();
+
+  // A failure starts a fresh worker. Give it the same signed-in library for the remaining journeys.
+  await page.goto(server.base + "/");
+  await page.getByLabel("Setup code").fill(server.setupCode);
+  await page.getByLabel("Username").fill(user);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Create account" }).click();
+  await expect(page.locator("nav.drawer")).toBeVisible();
+  await notNow(page);
+
+  await page.goto(server.base + "/add");
+  const file = join(serverRepo, "internal", "importer", "androiddb", "testdata", "android-3.12.1", "emulator-parity-library.db");
+  await page.locator("input[type=file][accept^='.db']").setInputFiles({ name: "AntennaPodBackup.db", mimeType: "application/octet-stream", buffer: readFileSync(file) });
+  await expect(page.getByText("The AntennaPod backup imported.")).toBeVisible({ timeout: 60_000 });
 });
 
 /** pushed are the facts the browser pushed, with the outcome of their receipts (by the push's responses). */
@@ -88,14 +100,22 @@ async function menu(row: ReturnType<Page["locator"]>, item: string): Promise<voi
   await page.getByRole("menuitem", { name: item }).click();
 }
 
-test("set up, log out and log in", async () => {
-  await page.goto(server.base + "/");
-  await page.getByLabel("Setup code").fill(server.setupCode);
-  await page.getByLabel("Username").fill(user);
-  await page.getByLabel("Password").fill(password);
-  await page.getByRole("button", { name: "Create account" }).click();
-  await expect(page.locator("nav.drawer")).toBeVisible();
-  await notNow(page);
+test("import an Android backup into the empty account", async () => {
+  await expect(page.getByText(/^Imported \d+ podcasts and \d+ episodes: 9 in the queue/)).toBeVisible();
+  // The podcasts whose settings stay on the device the backup came from (seven in this library) are listed.
+  await page.getByText("Podcast settings not imported (7)").click();
+  // Four of its feeds share a title: each is told apart by its address.
+  await expect(page.getByText(/^Automatic download lab \(https?:\/\/\S+\): Include in auto downloads, Episode filter$/)).toHaveCount(4);
+  const summary = await read<{ counters: { queue: number; inbox: number } }>("/v1/read/summary");
+  expect(summary.counters).toEqual({ queue: 9, inbox: 1 });
+  await page.goto(server.base + "/queue");
+  await expect(page.locator(".episode")).toHaveCount(9);
+  // Settings shows the account's import and its report after a reload.
+  await page.goto(server.base + "/settings");
+  await expect(page.getByText("The AntennaPod backup imported.")).toBeVisible();
+});
+
+test("log out and log in", async () => {
   await page.goto(server.base + "/settings");
   // A logout the server does not confirm keeps the session, and says so.
   for (const answer of [{ status: 503, body: "" }, { status: 503, body: '{"error":"server_busy","message":"Try again."}' }]) {
@@ -149,25 +169,6 @@ test("an import whose file cannot be read says so; a path that does not decode i
   await expect(page.locator("nav.drawer")).toBeVisible();
 });
 
-test("import an Android backup into the empty account", async () => {
-  await page.goto(server.base + "/add");
-  const file = join(serverRepo, "internal", "importer", "androiddb", "testdata", "android-3.12.1", "emulator-parity-library.db");
-  await page.locator("input[type=file][accept^='.db']").setInputFiles({ name: "AntennaPodBackup.db", mimeType: "application/octet-stream", buffer: readFileSync(file) });
-  await expect(page.getByText("The AntennaPod backup imported.")).toBeVisible({ timeout: 60_000 });
-  await expect(page.getByText(/^Imported \d+ podcasts and \d+ episodes: 9 in the queue/)).toBeVisible();
-  // The podcasts whose settings stay on the device the backup came from (seven in this library) are listed.
-  await page.getByText("Podcast settings not imported (7)").click();
-  // Four of its feeds share a title: each is told apart by its address.
-  await expect(page.getByText(/^Automatic download lab \(https?:\/\/\S+\): Include in auto downloads, Episode filter$/)).toHaveCount(4);
-  const summary = await read<{ counters: { queue: number; inbox: number } }>("/v1/read/summary");
-  expect(summary.counters).toEqual({ queue: 9, inbox: 1 });
-  await page.goto(server.base + "/queue");
-  await expect(page.locator(".episode")).toHaveCount(9);
-  // Settings shows the account's import and its report after a reload.
-  await page.goto(server.base + "/settings");
-  await expect(page.getByText("The AntennaPod backup imported.")).toBeVisible();
-});
-
 test("favorite an episode", async () => {
   await page.goto(server.base + "/episodes");
   const row = page.locator(".episode").first();
@@ -194,6 +195,45 @@ test("favorite an episode", async () => {
   await page.goto(server.base + "/episodes");
   await menu(page.locator(".episode", { hasText: title }).first(), "Add to favorites");
   await expect.poll(async () => (await episodes("/v1/read/favorites")).map((e) => e.title)).toContain(title);
+});
+
+test("a change still waiting after a reload is counted before logging out: the warning shows, and Cancel keeps the session", async () => {
+  // The server takes no push for now: the change waits in the journal (on the context, so a push sent as the page goes waits too).
+  await context.route("**/v1/push", (r) => r.fulfill({ status: 503, contentType: "application/json", body: '{"error":"server_busy","message":"Busy.","retry_after":600}' }));
+  await page.goto(server.base + "/episodes");
+  const favorites = new Set((await episodes("/v1/read/favorites")).map((e) => e.title));
+  let title = "";
+  for (let i = 0; !title; i++) {
+    const t = await page.locator(".episode").nth(i).locator(".episode-title").innerText();
+    if (!favorites.has(t)) title = t;
+  }
+  await menu(page.locator(".episode", { hasText: title }).first(), "Add to favorites");
+  // Reload only once the browser says it has saved the favorite.
+  await expect(page.getByText("1 episode added to favorites.")).toBeVisible();
+  // Press Logout as soon as Settings offers it, before any background count finishes.
+  const immediate = await page.addInitScript(() => {
+    const observer = new MutationObserver(() => {
+      const logout = [...document.querySelectorAll("button")].find((b) => b.textContent === "Logout" && !b.disabled);
+      if (!logout) return;
+      observer.disconnect();
+      logout.click();
+    });
+    observer.observe(document, { childList: true, subtree: true, attributes: true });
+  });
+  await page.goto(server.base + "/settings");
+  await immediate.dispose();
+  const warning = page.getByRole("dialog", { name: "Logout" });
+  await expect(warning.getByText("Some changes have not reached the server yet. If you log out now, they are kept and sent when you log in again.")).toBeVisible();
+  await warning.getByRole("button", { name: "Cancel" }).click();
+  await expect(warning).toHaveCount(0);
+  await context.unroute("**/v1/push");
+  await page.reload();
+  await settled();
+  expect((await episodes("/v1/read/favorites")).map((e) => e.title)).toContain(title);
+  // Unfavorite it again for the journeys that follow.
+  await page.goto(server.base + "/episodes");
+  await menu(page.locator(".episode", { hasText: title }).first(), "Remove from favorites");
+  await expect.poll(async () => (await episodes("/v1/read/favorites")).map((e) => e.title)).not.toContain(title);
 });
 
 test("remove from the Inbox, then Undo", async () => {
@@ -224,6 +264,9 @@ test("queue: add at the back, move to the top, remove and Undo", async () => {
   await expect.poll(queueIds).not.toContain(unqueued.episode_id);
   await page.getByRole("button", { name: "Undo" }).click();
   await expect.poll(async () => (await queueIds())[0]).toBe(unqueued.episode_id);
+  // Leave the imported queue for the independent selection and sort journeys.
+  await menu(page.locator(".episode").first(), "Remove from queue");
+  await expect.poll(queueIds).not.toContain(unqueued.episode_id);
   await settled();
   expect(queueRefusals()).toEqual([]);
 });
@@ -232,22 +275,22 @@ test("multi select: from a row's menu, Shift-click for a range, an action on the
   const queueIds = async () => (await episodes("/v1/read/queue")).map((e) => e.episode_id);
   await page.goto(server.base + "/queue");
   const rows = page.locator(".episode");
-  await expect(rows).toHaveCount(10);
+  await expect(rows).toHaveCount(9);
   const before = await queueIds();
   // "Multi select" in a row's menu starts selecting with that row.
   await menu(rows.nth(0), "Multi select");
   const bar = page.locator(".toolbar.action-mode");
-  await expect(bar.getByRole("heading")).toHaveText("1/10 selected");
+  await expect(bar.getByRole("heading")).toHaveText("1/9 selected");
   await expect(page.getByRole("toolbar", { name: "Multi select" })).toBeVisible();
   // Shift-click selects the range from the last row clicked; a click selects and deselects.
   await rows.nth(2).getByRole("checkbox").click({ modifiers: ["Shift"] });
-  await expect(bar.getByRole("heading")).toHaveText("3/10 selected");
+  await expect(bar.getByRole("heading")).toHaveText("3/9 selected");
   await expect(rows.nth(1)).toHaveClass(/selected/);
   await rows.nth(5).getByRole("checkbox").click();
-  await expect(bar.getByRole("heading")).toHaveText("4/10 selected");
+  await expect(bar.getByRole("heading")).toHaveText("4/9 selected");
   await rows.nth(5).getByRole("checkbox").click();
-  await expect(bar.getByRole("heading")).toHaveText("3/10 selected");
-  await page.screenshot({ path: ".work/multi-select.png" });
+  await expect(bar.getByRole("heading")).toHaveText("3/9 selected");
+  await page.screenshot({ path: test.info().outputPath("multi-select.png") });
   // The queue's actions: no Add to queue; Move to top hidden for the top block, Move to bottom shown.
   const actions = page.getByRole("toolbar", { name: "Multi select" });
   await expect(actions.getByRole("button", { name: "Add to queue" })).toHaveCount(0);
@@ -259,10 +302,10 @@ test("multi select: from a row's menu, Shift-click for a range, an action on the
   await menu(rows.nth(0), "Multi select");
   await bar.getByRole("button", { name: "More" }).click();
   await page.getByRole("menuitem", { name: "Select all", exact: true }).click();
-  await expect(bar.getByRole("heading")).toHaveText("10/10 selected");
+  await expect(bar.getByRole("heading")).toHaveText("9/9 selected");
   await bar.getByRole("button", { name: "More" }).click();
   await page.getByRole("menuitem", { name: "Deselect all" }).click();
-  await expect(bar.getByRole("heading")).toHaveText("0/10 selected");
+  await expect(bar.getByRole("heading")).toHaveText("0/9 selected");
   await actions.getByRole("button").first().click();
   await expect(page.locator(".snackbar", { hasText: "No items selected" })).toBeVisible();
   await page.keyboard.press("Escape");
@@ -302,7 +345,7 @@ test("queue: the sort dialog sorts on the server, Keep sorted places an add at i
     return page.getByRole("dialog", { name: "Sort" });
   };
   await page.goto(server.base + "/queue");
-  await expect(page.locator(".episode")).toHaveCount(10);
+  await expect(page.locator(".episode")).toHaveCount(9);
   let dialog = await sortDialog();
   await dialog.getByRole("button", { name: "Episode title" }).click(); // A→Z
   await expect.poll(async () => sorted((await queue()).map((e) => e.title), 1)).toBe(true);
@@ -325,7 +368,7 @@ test("queue: the sort dialog sorts on the server, Keep sorted places an add at i
   expect(sorted((await queue()).map((e) => e.title), -1)).toBe(true);
   // Random turns Keep sorted off; the server keeps the order this browser drew.
   await page.goto(server.base + "/queue");
-  await expect(page.locator(".episode")).toHaveCount(11);
+  await expect(page.locator(".episode")).toHaveCount(10);
   dialog = await sortDialog();
   await dialog.getByRole("button", { name: "Random" }).click();
   await expect(dialog.getByRole("checkbox", { name: "Keep sorted" })).toBeDisabled();
@@ -385,7 +428,7 @@ test("subscribe from an address", async () => {
 });
 
 test("a podcast unsubscribed here is added again from its address, and opens fresh", async () => {
-  const id = (await subscription("Journey Show"))!.podcast_id;
+  const id = await subscribeTo(feeds.url, "Journey Show");
   // A favorite of the podcast as it was, which a re-add does not bring back.
   await page.goto(`${server.base}/podcast/${encodeURIComponent(id)}`);
   await menu(page.locator(".episode", { hasText: "Journey episode 1" }), "Add to favorites");
@@ -623,7 +666,13 @@ test("Server section: Back up now makes a compressed backup, and the copies neve
   const now = section.locator(".server-backup-now");
   const backUp = now.getByRole("button", { name: "Back up now" });
   await expect(backUp).toBeEnabled();
-  await expect(section.getByText(/^Backups taken by hand/)).toHaveCount(0);
+  // The copies never deleted automatically are the backup folder's nottennapod-<UTC>-<n> entries: so far,
+  // the anchor backups taken after this account's import (PROTOCOL §17.15).
+  const kept = () => readdirSync(join(server.dataDir, "backups")).filter((n) => /^nottennapod-\d{8}-\d{6}-\d+(\.db(\.gz)?)?$/.test(n));
+  const before = kept().length;
+  expect(before).toBeGreaterThan(0);
+  const neverDeleted = (n: number) => section.getByText(new RegExp(`^Backups never deleted automatically: ${n} \\(\\d+(\\.\\d)? [KMG]B\\)\\. Delete them yourself when you no longer need them\\.$`));
+  await expect(neverDeleted(before)).toBeVisible();
   await expect(section.getByText(/^Databases kept by restores/)).toHaveCount(0);
   // Too little free space: the server's own words, and nothing made.
   const refusal = "The backup was not made: not enough free space for a backup: 900 MB free, 1100 MB needed. Older backups are kept.";
@@ -649,16 +698,17 @@ test("Server section: Back up now makes a compressed backup, and the copies neve
   await expect(backUp).toBeDisabled();
   await expect(now.getByRole("alert")).toHaveCount(0);
   release();
-  const made = now.getByRole("status").filter({ hasText: /^Backed up: nottennapod-\d{8}-\d{6}-\d+\.db\.gz \(\d+(\.\d)? [KMG]B\)\.$/ });
+  const made = now.getByRole("status").filter({ hasText: /^Backed up: nottennapod-\d{8}-\d{6}-\d+(\.db\.gz)? \(\d+(\.\d)? [KMG]B\)\.$/ });
   await expect(made).toBeVisible();
   await expect(backUp).toBeEnabled();
   await page.unroute("**/v1/admin/backup");
-  const file = (await made.textContent())!.match(/nottennapod-\S+\.db\.gz/)![0];
-  expect(readdirSync(join(server.dataDir, "backups"))).toContain(file);
-  await expect(section.getByText(/^Backups taken by hand: 1 \(\d+(\.\d)? [KMG]B\)\. They are never deleted automatically\.$/)).toBeVisible();
+  const file = (await made.textContent())!.match(/nottennapod-[\d-]+(\.db\.gz)?/)![0];
+  expect(kept()).toContain(file);
+  expect(kept()).toHaveLength(before + 1);
+  await expect(neverDeleted(before + 1)).toBeVisible();
   // A database a restore kept in the data folder.
-  const kept = join(server.dataDir, "nottennapod.db.pre-restore-20261001-000000");
-  writeFileSync(kept, Buffer.alloc(3 << 20));
+  const restored = join(server.dataDir, "nottennapod.db.pre-restore-20261001-000000");
+  writeFileSync(restored, Buffer.alloc(3 << 20));
   try {
     await page.reload();
     await expect(
@@ -666,9 +716,9 @@ test("Server section: Back up now makes a compressed backup, and the copies neve
         "Databases kept by restores: 1 (3.0 MB), in the data folder. They are never deleted automatically; delete them yourself when you no longer need them.",
       ),
     ).toBeVisible();
-    await expect(section.getByText(/^Backups taken by hand: 1 /)).toBeVisible();
+    await expect(neverDeleted(before + 1)).toBeVisible();
   } finally {
-    rmSync(kept, { force: true });
+    rmSync(restored, { force: true });
   }
 });
 

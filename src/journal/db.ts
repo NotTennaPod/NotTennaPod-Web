@@ -3,7 +3,7 @@
 // inside one are never handed out twice.
 
 export const DB_NAME = "nottennapod";
-export const DB_VERSION = 4;
+export const DB_VERSION = 6;
 
 /** Installation is the profile's transport for one account. */
 export interface InstallationRow {
@@ -37,6 +37,16 @@ export interface InstallationRow {
    * predecessor receipts kept for it since: an attempt finishes it only if none arrived meanwhile.
    */
   recovery?: { recovery_id: string; opened: boolean; finished: boolean; evidence?: number };
+  /**
+   * sync_stamp is the latest stamp a view the tab accepted carried, with that view's head
+   * (PROTOCOL §17.8): opaque, presented unchanged on pushes, kept across successors.
+   */
+  sync_stamp?: { head: { log_id: string; epoch: number; seq: number }; stamp: Record<string, unknown> };
+  /**
+   * reconnecting is a reconnection under way (PROTOCOL §17.9): from a `history_expired` answer
+   * until a view brings a fresh stamp, every unsent change pushes with `merge` consent.
+   */
+  reconnecting?: boolean;
 }
 
 /** Author is one tab load's author chain (PROTOCOL §12). */
@@ -98,7 +108,36 @@ export interface EntryRow {
   secrets?: Secret[]; // kept until the entry is retired
   awaited?: boolean; // the tab that made it waits for its outcome: a refusal outlasts retirement until that tab has it
   framing?: { transaction_id: string; present: number[] }; // a framed fact's transaction, never reframed
+  /**
+   * stale is the consent the entry is pushed with (PROTOCOL §17.7, §17.9): `merge` for a change
+   * late or unsent when the server said this browser was away, `discard` for one Use the server's
+   * library discards. It travels with the entry whatever slot it takes.
+   */
+  stale?: "merge" | "discard";
+  /** resent is a change a restore's merge sends again (PROTOCOL §17.14): its recovery, so a refusal is kept as that recovery's loss. */
+  resent?: string;
   created_at: number;
+}
+
+/** AsideRow is an entry of another library of the account, set aside until that library comes back (PROTOCOL §6.3, §17.16). */
+export interface AsideRow extends EntryRow {
+  /** library is the log_id of the library the entry was made for. */
+  library: string;
+}
+
+/** LogEntry is one line of the Synchronization log (PROTOCOL §17.9, §17.14). */
+export interface LogEntry {
+  id?: number;
+  account_id: string;
+  time: number;
+  /** kind is the line's kind: a reconnection, a late merge, a restore's outcome, a refusal it met, Use the server's library, or changes set aside for another library. */
+  kind: "reconnect" | "late" | "restore" | "lost" | "discard" | "aside";
+  text: string;
+  /** items are the changes it lists (what can't be recovered, what was discarded), one line each. */
+  items?: string[];
+  /** lost counts the changes that couldn't be recovered: the status line's note shows until the entry is seen. */
+  lost?: number;
+  seen?: boolean;
 }
 
 export function openDB(factory: IDBFactory = indexedDB, name = DB_NAME): Promise<IDBDatabase> {
@@ -129,6 +168,14 @@ export function openDB(factory: IDBFactory = indexedDB, name = DB_NAME): Promise
         const journal = req.transaction!.objectStore("journal");
         journal.createIndex("slot", ["account_id", "install_id", "install_seq"]);
         journal.createIndex("receipted", ["account_id", "install_id", "install_seq", "receipt.op_id"]);
+      }
+      if (e.oldVersion < 5) {
+        // The Synchronization log, by account and time.
+        db.createObjectStore("log", { keyPath: "id", autoIncrement: true }).createIndex("account", ["account_id", "time"]);
+      }
+      if (e.oldVersion < 6) {
+        // Entries of another library of the account (a replaced one), by library, kept until it comes back.
+        db.createObjectStore("aside", { keyPath: ["account_id", "library", "install_id", "install_seq"] });
       }
     };
     req.onsuccess = () => {

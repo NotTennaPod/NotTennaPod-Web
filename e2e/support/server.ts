@@ -1,12 +1,12 @@
 // A NotTennaPod-Server for one test worker: a fresh data directory, the app
-// from dist/, feeds allowed from this machine; and a small feed server.
+// from dist/ or embedded for release, feeds allowed from this machine; and a small feed server.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { root, serverBinary } from "./build.ts";
+import { embedded, root, serverBinary } from "./build.ts";
 
 export interface RunningServer {
   base: string;
@@ -15,22 +15,25 @@ export interface RunningServer {
   stop: () => Promise<void>;
   /** halt stops the server and keeps its data, for the CLI (a restore) and resume. */
   halt: () => Promise<void>;
-  resume: () => Promise<void>;
+  /** resume starts the halted server again, with `args` added to its command line (such as --dev-clock-offset). */
+  resume: (args?: string[]) => Promise<void>;
   /** cli runs the server binary's command line, such as keys export or restore. */
   cli: (args: string[]) => string;
 }
 
 /** env adds to the server's environment: a journey's server that trusts the fixture publisher's certificate (SSL_CERT_FILE). */
 export async function startServer(opts: { env?: Record<string, string> } = {}): Promise<RunningServer> {
+  const web = embedded ? [] : ["--web-dir", join(root, "dist")];
   const dir = mkdtempSync(join(tmpdir(), "ntp-e2e-"));
-  const port = 20000 + Math.floor(Math.random() * 20000);
-  const base = `http://127.0.0.1:${port}`;
+  // Let the OS bind a free port for each server. Reuse it on resume so
+  // existing browser sessions keep their origin through a restore.
+  let address = "127.0.0.1:0";
   let proc: ChildProcess | undefined;
-  const launch = async () => {
+  const launch = async (args: string[] = []) => {
     const p = spawn(
       serverBinary,
-      ["--listen", `127.0.0.1:${port}`, "--data-dir", join(dir, "data"), "--web-dir", join(root, "dist"), "--dev-allow-loopback-feeds",
-        "--refresh-interval", "24h"],
+      ["--listen", address, "--data-dir", join(dir, "data"), ...web, "--dev-allow-loopback-feeds",
+        "--refresh-interval", "24h", ...args],
       { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, ...opts.env } },
     );
     proc = p;
@@ -38,12 +41,19 @@ export async function startServer(opts: { env?: Record<string, string> } = {}): 
     p.stderr?.on("data", (d) => (log += String(d)));
     const deadline = Date.now() + 30_000;
     for (;;) {
-      try {
-        if ((await fetch(`${base}/healthz`)).ok) break;
-      } catch {
-        /* not up yet */
+      // Only probe the listener this child opened, even when resuming.
+      const bound = /\baddress=(127\.0\.0\.1:\d+)\s/.exec(log)?.[1];
+      if (bound) {
+        address = bound;
+        try {
+          if ((await fetch(`http://${address}/healthz`)).ok) break;
+        } catch {
+          /* not up yet */
+        }
       }
-      if (Date.now() > deadline) throw new Error(`server did not start: ${log}`);
+      if (p.exitCode !== null || p.signalCode !== null || Date.now() > deadline) {
+        throw new Error(`server did not start: ${log}`);
+      }
       await new Promise((r) => setTimeout(r, 100));
     }
   };
@@ -54,19 +64,33 @@ export async function startServer(opts: { env?: Record<string, string> } = {}): 
     p.kill("SIGTERM");
     await new Promise((r) => p.once("exit", r));
   };
-  await launch();
-  const setupCode = readFileSync(join(dir, "data", "setup-code"), "utf8").trim();
+  const stop = async () => {
+    await halt();
+    rmSync(dir, { recursive: true, force: true });
+  };
+  let setupCode: string;
+  try {
+    await launch();
+    if (embedded) {
+      // The index names the hashed script and stylesheet of this web build.
+      const index = await fetch(`http://${address}/`).then((r) => r.text());
+      if (index !== readFileSync(join(root, "dist", "index.html"), "utf8")) {
+        throw new Error("NTP_SERVER_BINARY does not embed this web build.");
+      }
+    }
+    setupCode = readFileSync(join(dir, "data", "setup-code"), "utf8").trim();
+  } catch (error) {
+    await stop();
+    throw error;
+  }
   return {
-    base,
+    base: `http://${address}`,
     setupCode,
     dataDir: join(dir, "data"),
     halt,
     resume: launch,
     cli: (args) => execFileSync(serverBinary, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }),
-    stop: async () => {
-      await halt();
-      rmSync(dir, { recursive: true, force: true });
-    },
+    stop,
   };
 }
 

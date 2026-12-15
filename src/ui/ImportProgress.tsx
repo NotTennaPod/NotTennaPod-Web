@@ -4,6 +4,7 @@
 // damaged or foreign-chunked one with Start again. Add podcast and Settings
 // show the same job.
 import { useEffect, useState } from "preact/hooks";
+import type { RefObject } from "preact";
 import { w } from "../i18n.ts";
 import * as job from "../app/importJob.ts";
 import { Confirm } from "./components.tsx";
@@ -20,6 +21,32 @@ export function useImportJob(): job.JobView {
     return off;
   }, []);
   return view;
+}
+
+/** importAccept is what each import's file chooser offers. */
+export const importAccept = { opml: ".opml,.xml,text/xml,text/x-opml", android_db: ".db,application/octet-stream" } as const;
+
+/**
+ * ImportFileInput is an import's file chooser, hidden: its row opens it
+ * (input.current.click()), and the file chosen starts the tab's import of that
+ * kind, or continues its interrupted upload.
+ */
+export function ImportFileInput({ kind, input }: { kind: "opml" | "android_db"; input: RefObject<HTMLInputElement | null> }) {
+  return (
+    <input
+      ref={input}
+      type="file"
+      accept={importAccept[kind]}
+      hidden
+      onChange={(e) => {
+        const el = e.target as HTMLInputElement;
+        const f = el.files?.[0];
+        // Cleared, so the same file can be chosen again (to continue its upload).
+        el.value = "";
+        if (f) job.choose(f, kind);
+      }}
+    />
+  );
 }
 
 /** ImportProgress shows the tab's import job; it renders nothing while there is none. */

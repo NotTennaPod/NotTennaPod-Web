@@ -6,6 +6,8 @@ export interface Head {
   log_id: string;
   epoch: number;
   seq: number;
+  /** stamp is the `sync_stamp` the view carried, at the server's current head (PROTOCOL §17.8): opaque, kept with the head it came with. */
+  stamp?: Record<string, unknown>;
 }
 
 export interface RecordValue {
@@ -91,12 +93,23 @@ export interface Installation {
   capabilities: string[];
   created_at: number;
   last_seen_at: number;
+  /** last_synced_at is when the installation last acknowledged a synchronization (PROTOCOL §17.8); absent or null: never. */
+  last_synced_at?: number | null;
   revoked: boolean;
   superseded: boolean;
   current: boolean;
 }
 
+/** liveDevices are the installations a person has: neither removed nor superseded by a successor (a device's earlier identity after a restore). */
+export const liveDevices = (all: Installation[]): Installation[] => all.filter((d) => !d.revoked && !d.superseded);
+
+export interface LatestListening {
+  episode_id: string;
+  last_played: number;
+}
+
 export interface Summary {
+  latest_listening?: LatestListening;
   head: Head;
   counters: Counters;
   account_id: string;
@@ -154,26 +167,38 @@ export interface Preview {
   };
 }
 
+/**
+ * view reads a view: a `sync_stamp` it carries (protocol 2, a view at the
+ * current head, PROTOCOL §17.8) travels with its head, so whoever accepts the
+ * head keeps the stamp with it.
+ */
+async function view<T extends { head: Head }>(path: string, q?: Query, signal?: AbortSignal): Promise<T> {
+  const v = await get<T & { sync_stamp?: unknown }>(path, q, signal);
+  const stamp = v.sync_stamp;
+  if (stamp && typeof stamp === "object" && !Array.isArray(stamp) && v.head) v.head.stamp = stamp as Record<string, unknown>;
+  return v;
+}
+
 export const reads = {
-  summary: (signal?: AbortSignal) => get<Summary>("/v1/read/summary", undefined, signal),
-  home: (q: Query, signal?: AbortSignal) => get<Home>("/v1/read/home", q, signal),
-  subscriptions: (q: Query, signal?: AbortSignal) => get<ListPage<PodcastRow>>("/v1/read/subscriptions", q, signal),
-  episodes: (q: Query, signal?: AbortSignal) => get<ListPage<EpisodeRow>>("/v1/read/episodes", q, signal),
+  summary: (signal?: AbortSignal) => view<Summary>("/v1/read/summary", undefined, signal),
+  home: (q: Query, signal?: AbortSignal) => view<Home>("/v1/read/home", q, signal),
+  subscriptions: (q: Query, signal?: AbortSignal) => view<ListPage<PodcastRow>>("/v1/read/subscriptions", q, signal),
+  episodes: (q: Query, signal?: AbortSignal) => view<ListPage<EpisodeRow>>("/v1/read/episodes", q, signal),
   podcastEpisodes: (id: string, q: Query, signal?: AbortSignal) =>
-    get<ListPage<EpisodeRow>>(`/v1/read/podcasts/${encodeURIComponent(id)}/episodes`, q, signal),
+    view<ListPage<EpisodeRow>>(`/v1/read/podcasts/${encodeURIComponent(id)}/episodes`, q, signal),
   podcast: (id: string, signal?: AbortSignal) =>
-    get<{ head: Head; counters: Counters; podcast: PodcastRow }>(`/v1/read/podcasts/${encodeURIComponent(id)}`, undefined, signal),
+    view<{ head: Head; counters: Counters; podcast: PodcastRow }>(`/v1/read/podcasts/${encodeURIComponent(id)}`, undefined, signal),
   episode: (id: string, signal?: AbortSignal) =>
-    get<{ head: Head; counters: Counters; episode: EpisodeRow; podcast: PodcastRow }>(
+    view<{ head: Head; counters: Counters; episode: EpisodeRow; podcast: PodcastRow }>(
       `/v1/read/episodes/${encodeURIComponent(id)}`,
       undefined,
       signal,
     ),
-  queue: (q: Query, signal?: AbortSignal) => get<ListPage<EpisodeRow>>("/v1/read/queue", q, signal),
-  inbox: (q: Query, signal?: AbortSignal) => get<ListPage<EpisodeRow>>("/v1/read/inbox", q, signal),
-  favorites: (q: Query, signal?: AbortSignal) => get<ListPage<EpisodeRow>>("/v1/read/favorites", q, signal),
-  history: (q: Query, signal?: AbortSignal) => get<ListPage<EpisodeRow>>("/v1/read/history", q, signal),
-  statistics: (q: Query, signal?: AbortSignal) => get<Statistics>("/v1/read/statistics", q, signal),
+  queue: (q: Query, signal?: AbortSignal) => view<ListPage<EpisodeRow>>("/v1/read/queue", q, signal),
+  inbox: (q: Query, signal?: AbortSignal) => view<ListPage<EpisodeRow>>("/v1/read/inbox", q, signal),
+  favorites: (q: Query, signal?: AbortSignal) => view<ListPage<EpisodeRow>>("/v1/read/favorites", q, signal),
+  history: (q: Query, signal?: AbortSignal) => view<ListPage<EpisodeRow>>("/v1/read/history", q, signal),
+  statistics: (q: Query, signal?: AbortSignal) => view<Statistics>("/v1/read/statistics", q, signal),
   frontier: (cursor: string) => get<{ cursor: string; frontier: string[] }>("/v1/read/frontier", { cursor }),
   preview: (body: { url: string; username?: string; password?: string }) => post<Preview>("/v1/read/preview", body),
 };

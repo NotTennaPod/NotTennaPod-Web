@@ -3,7 +3,9 @@
 // importMachine.ts. The job belongs to the account and sign-in it began under:
 // an answer that arrives after either changed is dropped and the job stops
 // (detach); the server keeps the uploaded chunks for that account. Leaving
-// the page while the file is read or sent asks first.
+// the page while the file is read or sent asks first. Replace library
+// (PROTOCOL §17.16) is the same job, reserved with `replace` and finished
+// with the username the person typed.
 import { currentAccount, currentGeneration, request, requestStrict } from "../api/http.ts";
 import { Sha256 } from "../util/random.ts";
 import * as m from "./importMachine.ts";
@@ -24,6 +26,8 @@ interface Job {
   file?: File;
   info?: m.FileInfo;
   fingerprint?: string;
+  /** confirm is a Replace library's: the username the person typed to confirm it. */
+  confirm?: string;
   state: m.JobState;
 }
 
@@ -130,7 +134,14 @@ async function perform(j: Job, cmd: m.Command): Promise<m.Outcome<unknown>> {
         // What the reserving state names: the chosen file, or the file of an import started again.
         const r = j.state.k === "reserving" ? j.state : { file: j.info!, fingerprint: j.fingerprint };
         return m.outcome(
-          m.parseImport(await requestStrict("POST", "/v1/import", { kind: r.file.kind, fingerprint: r.fingerprint, size: r.file.size, file_name: r.file.name }, signal)),
+          m.parseImport(
+            await requestStrict(
+              "POST",
+              "/v1/import",
+              { kind: r.file.kind, fingerprint: r.fingerprint, size: r.file.size, file_name: r.file.name, ...(j.confirm !== undefined && { replace: true }) },
+              signal,
+            ),
+          ),
         );
       }
       case "current":
@@ -146,7 +157,7 @@ async function perform(j: Job, cmd: m.Command): Promise<m.Outcome<unknown>> {
         await request("PUT", `/v1/import/${id}/chunks/${cmd.n}`, await chunkBody(j.file!, cmd.n), signal);
         return { ok: true, value: {} };
       case "finish":
-        return m.outcome(m.parseImport(await requestStrict("POST", `/v1/import/${id}/finish`, {}, signal)));
+        return m.outcome(m.parseImport(await requestStrict("POST", `/v1/import/${id}/finish`, im?.replace ? { confirm: j.confirm } : {}, signal)));
       case "cancel":
         return m.outcome(m.parseImport(await requestStrict("POST", `/v1/import/${id}/cancel`, {}, signal)));
       case "hash":
@@ -224,12 +235,16 @@ export function attach(): void {
   })();
 }
 
-/** choose starts an import of file, or continues the interrupted upload with it (only the same file). */
-export function choose(file: File, kind: "opml" | "android_db"): void {
+/**
+ * choose starts an import of file, or continues the interrupted upload with it
+ * (only the same file). confirm makes it a Replace library, confirmed with that
+ * username.
+ */
+export function choose(file: File, kind: "opml" | "android_db", confirm?: string): void {
   const info: m.FileInfo = { name: file.name, size: file.size, kind };
   const before = job?.state ?? view.state;
   if (m.busy(before)) return;
-  const refusal = m.chooseCheck(before, info);
+  const refusal = m.chooseCheck(before, info, confirm);
   if (refusal) {
     publish({ ...view, notice: refusal });
     return;
@@ -244,6 +259,7 @@ export function choose(file: File, kind: "opml" | "android_db"): void {
   j.file = file;
   j.info = info;
   j.fingerprint = undefined;
+  j.confirm = confirm;
   apply(j, { state: { k: "hashing", file: info, read: 0, resume } }, true);
   void (async () => {
     try {

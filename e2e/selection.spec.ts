@@ -1,5 +1,6 @@
 // Multi select across pages and screens: Select all keeps covering the rows loaded
-// later, and leaving the list ends its action mode; Undo of a removal of a
+// later, and leaving the list ends its action mode; Add to queue of 100 episodes
+// as a page's first push reaches the server; Undo of a removal of a
 // power user's whole queue puts it back as it was, and Undo split into several
 // facts gives what one restore gives on the server.
 import "fake-indexeddb/auto"; // the journals of the devices of the Undo differential
@@ -87,6 +88,56 @@ test("Select all covers the rows loaded later, and leaving the list ends its act
   }
 });
 
+
+test("Add to queue of 100 episodes as a page's first push reaches the server", async ({ page }) => {
+  // Ordinary titles and addresses: the push carries over 64 KiB, so it is the large first push a fresh page sends.
+  const feed = createServer((_req, res) => {
+    const items = Array.from({ length: 100 }, (_, i) =>
+      `<item><title>Show L episode ${i}: a conversation about the week's news, with listener questions</title><guid>https://show-l.example/episodes/${i}/0b789767-6617-4824-b6e6</guid>` +
+      `<enclosure url="https://media.show-l.example/audio/episode-${i}-a-conversation-about-the-weeks-news.mp3" length="1000" type="audio/mpeg"/></item>`,
+    ).join("");
+    res.writeHead(200, { "Content-Type": "application/rss+xml" });
+    res.end(`<?xml version="1.0"?><rss version="2.0"><channel><title>Show L</title>${items}</channel></rss>`);
+  });
+  await new Promise<void>((r) => feed.listen(0, "127.0.0.1", r));
+  const server = await startServer();
+  try {
+    await page.goto(server.base);
+    await page.getByLabel("Setup code").fill(server.setupCode);
+    await page.getByLabel("Username").fill("owner");
+    await page.getByLabel("Password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create account" }).click();
+    await expect(page.locator("nav.drawer")).toBeVisible();
+    await notNow(page);
+    await page.goto(server.base + "/add");
+    await page.getByLabel("Add podcast by RSS address").fill(`http://127.0.0.1:${(feed.address() as AddressInfo).port}/feed`);
+    await page.getByRole("button", { name: "Episodes preview" }).click();
+    await page.getByRole("button", { name: "Subscribe", exact: true }).click();
+    let id = "";
+    await expect
+      .poll(async () => (id = (await page.evaluate(async () => (await fetch("/v1/read/subscriptions")).json())).items?.[0]?.podcast_id ?? ""), { timeout: 60_000 })
+      .toBeTruthy();
+    await expect
+      .poll(async () => page.evaluate(async (id) => (await (await fetch(`/v1/read/podcasts/${encodeURIComponent(id)}/episodes`)).json()).total, id), { timeout: 70_000 })
+      .toBe(100);
+    // A page loaded afresh: its first push is the whole action.
+    await page.goto(`${server.base}/podcast/${encodeURIComponent(id)}`);
+    await expect(page.locator("li.episode")).toHaveCount(100);
+    await page.locator("li.episode").first().click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Multi select", exact: true }).click();
+    const mode = page.locator(".toolbar.action-mode");
+    await mode.getByRole("button", { name: "More" }).click();
+    await page.getByRole("menuitem", { name: "Select all", exact: true }).click();
+    await expect(mode.locator("h1")).toHaveText("100/100 selected");
+    await page.getByRole("button", { name: "Add to queue", exact: true }).click();
+    await expect
+      .poll(async () => page.evaluate(async () => (await (await fetch("/v1/read/queue?limit=500")).json()).items.length), { timeout: 30_000 })
+      .toBe(100);
+  } finally {
+    await new Promise<void>((r) => feed.close(() => r()));
+    await server.stop();
+  }
+});
 
 test("Undo of a multi-select removal of a queue of 9,000 episodes puts every episode back in its place, on the server and after a reload", async ({ page, browserName }) => {
   test.skip(browserName !== "chromium", "Undo's facts are the same in every engine (test/bulkSize.test.ts)");

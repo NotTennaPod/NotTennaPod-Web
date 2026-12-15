@@ -6,7 +6,10 @@ export default defineConfig({
   // NotTennaPod-Server and runs with its own config (journeys, player, layout, acceptance).
   testMatch: /shownotes\.spec\.ts$/,
   forbidOnly: true,
-  timeout: 0, // no time limit on a test; each wait has its own
+  workers: 3,
+  outputDir: ".work/shownotes-results",
+  globalTimeout: 140_000,
+  timeout: 0, // each wait has its own deadline
   reporter: [["list"]],
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"] } },

@@ -19,8 +19,10 @@
     "layout": "playwright test -c playwright.layout.config.ts",
     "player": "playwright test -c playwright.player.config.ts",
     "acceptance": "playwright test -c playwright.acceptance.config.ts",
-    "short": "node scripts/strings.mjs --check && npm run check && npm run layout && playwright test -c playwright.journeys.config.ts e2e/journeys.spec.ts && playwright test -c playwright.player.config.ts e2e/player-close.spec.ts e2e/player-close-visible.spec.ts",
-    "full": "export NTP_FULL=1 && node scripts/strings.mjs --check && npm run check && npm run journeys && npm run player && npm run layout && playwright test && npm run acceptance",
+    "shownotes": "playwright test",
+    "changed": "node scripts/full.mjs changed",
+    "release": "node scripts/full.mjs release",
+    "full": "node scripts/full.mjs",
     "actor": "node e2e/acceptance/actor.ts"
   },
   "dependencies": {

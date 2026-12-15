@@ -330,7 +330,9 @@
 .seek-card {
   position: absolute;
   bottom: calc(100% + 12px);
-  left: 50%;
+  /* Align the same fraction of the card and slider so both edges stay inside. */
+  --point: 50%;
+  left: var(--point);
   z-index: 1;
   display: flex;
   flex-direction: column;
@@ -344,8 +346,22 @@
   font-size: 16px;
   text-align: center;
   overflow-wrap: anywhere;
-  transform: translateX(-50%);
+  transform: translateX(calc(-1 * var(--point)));
   pointer-events: none;
+}
+
+/* The short bar has room over the time labels on either side. */
+.player-bar-position .seek-card {
+  max-width: 240px;
+  padding-inline: 16px;
+  transform: translateX(-50%);
+}
+
+.player-bar-position .seek-card span[dir] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
 }
 
 @media (prefers-color-scheme: dark) {

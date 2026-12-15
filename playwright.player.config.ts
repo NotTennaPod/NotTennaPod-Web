@@ -7,10 +7,11 @@ export default defineConfig({
   testDir: "e2e",
   testMatch: /(player(-races|-start|-chapters|-close|-close-visible)?|feed)\.spec\.ts$/,
   globalSetup: "./e2e/support/build.ts",
-  timeout: 0, // no time limit on a test; each wait has its own
+  globalTimeout: 420_000,
+  timeout: 0, // each wait has its own deadline
   expect: { timeout: 15_000 },
   fullyParallel: false,
-  workers: 1,
+  workers: 4,
   forbidOnly: true,
   reporter: [["list"]],
   // A failing test keeps its trace: the action log, DOM and ARIA snapshots,

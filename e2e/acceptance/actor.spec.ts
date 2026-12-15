@@ -386,10 +386,8 @@ test("import: an upload the server refuses reads as an error with the screen's t
   try {
     const file = join(dir, "subscriptions.opml");
     writeFileSync(file, `<?xml version="1.0"?><opml version="2.0"><head><title>Subscriptions</title></head><body><outline type="rss" text="Show" xmlUrl="${feeds.url}"/></body></opml>`);
-    const refused = {
-      state: "error",
-      text: `${t("import_error_label")}: This account already has a library, so an import would overwrite or mix it. Import into a new, empty account instead.`,
-    };
+    // The screen's text is the label and the server's refusal, in the server's words.
+    const refused = { state: "error", text: expect.stringMatching(new RegExp(`^${t("import_error_label")}: This account already has a library\\b`)) };
     expect(await actor.ok("import", "w1", { file })).toEqual(refused);
     expect(await actor.ok("import_result", "w1")).toEqual(refused);
   } finally {

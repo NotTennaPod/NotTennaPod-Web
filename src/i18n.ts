@@ -2,7 +2,7 @@
 // NotTennaPod-iOS ships them (src/generated/strings.ts). Formats use the
 // Apple specifiers the table holds: %@ and %d, positional (%1$@) or not.
 import { strings, plurals, type StringKey, type PluralKey } from "./generated/strings.ts";
-import { web, type WebKey } from "./webStrings.ts";
+import { web, webPlurals, type WebKey, type WebPluralKey } from "./webStrings.ts";
 
 export type { StringKey, PluralKey };
 
@@ -35,4 +35,10 @@ export function plural(key: PluralKey, count: number, ...args: (string | number)
 /** w is a browser-only string (src/webStrings.ts), formatted. */
 export function w(key: WebKey, ...args: (string | number)[]): string {
   return format(web[key], args);
+}
+
+/** wp is a browser-only plural string (src/webStrings.ts) for count. */
+export function wp(key: WebPluralKey, count: number): string {
+  const forms = webPlurals[key] as Record<string, string>;
+  return format(forms[rules.select(count)] ?? forms.other!, [count]);
 }

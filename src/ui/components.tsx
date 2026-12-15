@@ -175,13 +175,15 @@ export function Empty({ icon, title, text }: { icon: IconName; title: string; te
  * progress, until it is journaled; the caller closes it then. A failure is
  * shown in the dialog.
  */
-export function Confirm({ title, message, confirm, dismiss, onConfirm, onCancel }: {
+export function Confirm({ title, message, confirm, dismiss, onConfirm, onCancel, children }: {
   title: string;
   message: string;
   confirm?: string;
   dismiss?: string;
   onConfirm: () => void | Promise<void>;
   onCancel: () => void;
+  /** children follow the message: what the confirmation is about, listed. */
+  children?: ComponentChildren;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [busy, setBusy] = useState(false);
@@ -213,6 +215,7 @@ export function Confirm({ title, message, confirm, dismiss, onConfirm, onCancel 
     >
       <h2 id="confirm-title">{title}</h2>
       <p>{message}</p>
+      {children}
       {busy && <progress class="dialog-progress" aria-label={t("please_wait")} />}
       {failed && (
         <p class="dialog-error" role="alert" dir="auto">

@@ -45,13 +45,20 @@ export function progressLine(s: JobState): Line | undefined {
       return { text: w("import_checking"), bar: true };
     case "processing":
       // Not known (waiting, or the server restarted) is shown without numbers, never as zero.
-      return s.phase?.phase === "importing"
-        ? { text: w("import_importing", String(s.phase.done), String(s.phase.total)), value: s.phase.done, max: s.phase.total, bar: true }
-        : { text: w("import_uploading"), bar: true };
+      switch (s.phase?.phase) {
+        case "importing":
+          return { text: w("import_importing", String(s.phase.done), String(s.phase.total)), value: s.phase.done, max: s.phase.total, bar: true };
+        case "backing_up":
+          return { text: w("replace_backing_up"), bar: true };
+        case "publishing":
+          return { text: w("replace_publishing"), bar: true };
+        default:
+          return { text: w("import_uploading"), bar: true };
+      }
     case "published":
       return refreshLine(s.refresh);
     case "interrupted":
-      return { text: w("import_interrupted", s.im.file_name) };
+      return { text: w(s.im.replace ? "replace_interrupted" : "import_interrupted", s.im.file_name) };
     case "mismatch":
       return { text: s.why === "layout" ? w("import_layout") : w("import_damaged") };
     case "gone":
@@ -69,6 +76,8 @@ export function noticeText(n: Notice): string {
       return w("import_cancelled");
     case "other_import":
       return w("import_other", n.file);
+    case "replace_in_settings":
+      return w("replace_in_settings");
     case "error":
       return `${t("import_error_label")}: ${n.message === "too_large" ? w("import_too_large") : n.message}`;
   }

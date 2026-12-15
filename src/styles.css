@@ -825,6 +825,62 @@ section > h3 {
   background: none;
 }
 
+/* Android's preference screens (Backup & restore): a category's title in the accent colour,
+   then its rows, full width, the title above its summary, padded 16 px, highlighted when pointed at. */
+.preference-category {
+  margin-top: 8px;
+  padding: 0;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.preference-rows {
+  display: flex;
+  flex-direction: column;
+  margin-inline: -16px;
+}
+
+.preference-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-height: 48px;
+  padding: 16px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.preference-row:hover {
+  background: var(--divider);
+}
+
+.preference-title {
+  font-size: 16px;
+}
+
+.preference-summary {
+  font-size: 14px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.preference-row:disabled {
+  cursor: default;
+  background: none;
+  opacity: 0.38;
+}
+
+.please-wait > p {
+  margin: 0;
+}
+
 /* The import's progress: its line, a bar as wide as the section, and its actions. */
 .import-progress {
   display: flex;
@@ -890,7 +946,8 @@ input {
 }
 
 /* A message naming something without a space (a file's name) wraps inside the dialog. */
-.dialog > p {
+.dialog > p,
+.dialog > form > p {
   overflow-wrap: anywhere;
 }
 
@@ -1213,6 +1270,33 @@ button.episode-main {
 /* Diagnostics: names, addresses and machine-readable reasons wrap within the page. */
 .diagnostics li {
   overflow-wrap: anywhere;
+}
+
+/* The Synchronization log and Use the server's library's list: feed addresses and change names wrap within the page. */
+.sync-log li,
+.change-groups li {
+  overflow-wrap: anywhere;
+}
+
+/* Lines, and the changes a line lists, as rows: no markers to fall outside the page in either direction. */
+.sync-log ul,
+.change-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sync-log ul ul {
+  gap: 4px;
+  margin-top: 4px;
+  padding-inline-start: 16px;
+}
+
+.sync-log > button {
+  align-self: flex-start;
 }
 
 /* The service page's recovery key: its state, then its action. */

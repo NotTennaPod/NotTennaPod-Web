@@ -12,24 +12,8 @@ import { acknowledge, append, entries, installation, newAuthor } from "../src/jo
 import { takeSuccessor } from "../src/journal/successor.ts";
 import { handlers, post } from "../src/api/http.ts";
 import { FakeServer } from "./fakeServer.ts";
-import { cursor as cursorAt, registered, tabSync } from "./profile.ts";
+import { FakeChannel, cursor as cursorAt, registered, tabSync } from "./profile.ts";
 
-/** FakeChannel is BroadcastChannel between the tabs of one test. */
-class FakeChannel extends EventTarget {
-  static open = new Set<FakeChannel>();
-  readonly name: string;
-  constructor(name: string) {
-    super();
-    this.name = name;
-    FakeChannel.open.add(this);
-  }
-  postMessage(data: unknown) {
-    for (const c of FakeChannel.open) if (c !== this && c.name === this.name) queueMicrotask(() => c.dispatchEvent(new MessageEvent("message", { data })));
-  }
-  close() {
-    FakeChannel.open.delete(this);
-  }
-}
 (globalThis as Record<string, unknown>).BroadcastChannel = FakeChannel;
 const { Sync } = await import("../src/app/sync.ts");
 const { boot, database } = await import("../src/app/boot.ts");
@@ -79,7 +63,7 @@ async function until(check: () => boolean | Promise<boolean>, what: string): Pro
 }
 
 /**
- * hold stops a connection's next installation transaction after it commits:
+ * hold stops a connection's next transaction writing the installation after it commits:
  * the tab's continuation waits until release (never, for a tab that closed).
  */
 function hold(db: IDBDatabase): { reached: Promise<void>; release: () => void } {
@@ -90,7 +74,7 @@ function hold(db: IDBDatabase): { reached: Promise<void>; release: () => void } 
   const original = db.transaction.bind(db);
   db.transaction = ((stores: string | string[], ...rest: unknown[]) => {
     const t = (original as (...a: unknown[]) => IDBTransaction)(stores, ...rest);
-    if (JSON.stringify([stores].flat()) !== '["installations"]' || rest[0] !== "readwrite") return t;
+    if (![stores].flat().includes("installations") || rest[0] !== "readwrite") return t;
     db.transaction = original;
     Object.defineProperty(t, "oncomplete", {
       get: () => null,

@@ -7,7 +7,8 @@ export default defineConfig({
   testDir: "e2e",
   testMatch: /layout\.spec\.ts$/,
   globalSetup: "./e2e/support/build.ts",
-  timeout: 0, // no time limit on a test; each wait has its own
+  globalTimeout: 165_000,
+  timeout: 0, // each wait has its own deadline
   fullyParallel: false,
   workers: 3,
   reporter: [["list"]],

@@ -9,6 +9,7 @@
     "../src",
     "./",
     "../scripts/*.d.mts",
+    "../scripts/*.ts",
     "../e2e",
     "../playwright.config.ts"
   ]

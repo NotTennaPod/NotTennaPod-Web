@@ -7,7 +7,7 @@ import { createServer, request as forward, type IncomingHttpHeaders, type Server
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { startServer } from "./support/server.ts";
+import { startFeeds, startServer } from "./support/server.ts";
 import { notNow } from "./support/offer.ts";
 
 const user = "owner";
@@ -25,7 +25,7 @@ interface Proxy {
 }
 
 /** startProxy passes every request to the server unchanged (its Host too), and holds the one answer asked to arrive late. */
-async function startProxy(target: string): Promise<Proxy> {
+async function startProxy(target: string, silenceFirstStream = false): Promise<Proxy> {
   const to = new URL(target);
   let gotHeld!: (h: IncomingHttpHeaders) => void;
   const held = new Promise<IncomingHttpHeaders>((r) => (gotHeld = r));
@@ -40,7 +40,15 @@ async function startProxy(target: string): Promise<Proxy> {
       }
       if (!late) {
         res.writeHead(answer.statusCode ?? 502, headers);
-        answer.pipe(res);
+        if (silenceFirstStream && req.url === "/v1/events") {
+          // A broken proxy delivers the first hint, then leaves the socket open forever.
+          silenceFirstStream = false;
+          answer.once("data", (chunk) => res.write(chunk));
+          answer.resume();
+        } else {
+          answer.pipe(res);
+        }
+        res.on("close", () => answer.destroy());
         return;
       }
       const body: Buffer[] = [];
@@ -161,6 +169,52 @@ test("a session renewal whose answer arrives after logging out and in again keep
   } finally {
     await context.close();
     feed.close();
+    await proxy.stop();
+    await server.stop();
+  }
+});
+
+test("an open but silent event stream recovers a subscription made on another device", async ({ page, browser }) => {
+  const server = await startServer();
+  const proxy = await startProxy(server.base, true);
+  const feeds = await startFeeds();
+  const other = await browser.newPage();
+  try {
+    await other.goto(server.base);
+    await other.getByLabel("Setup code").fill(server.setupCode);
+    await other.getByLabel("Username").fill(user);
+    await other.getByLabel("Password").fill(password);
+    await other.getByRole("button", { name: "Create account" }).click();
+    await expect(other.locator("nav.drawer")).toBeVisible();
+    await notNow(other);
+
+    await page.clock.install();
+    await page.goto(proxy.base);
+    const streams: number[] = [];
+    page.on("response", (r) => {
+      if (new URL(r.url()).pathname === "/v1/events") streams.push(r.status());
+    });
+    await logIn(page);
+    await expect.poll(() => streams).toEqual([200]);
+    await page.waitForLoadState("networkidle");
+
+    await other.goto(server.base + "/add");
+    await other.getByLabel("Add podcast by RSS address").fill(feeds.url);
+    await other.getByRole("button", { name: "Episodes preview" }).click();
+    await other.getByRole("button", { name: "Subscribe", exact: true }).click();
+    const show = (p: Page) => p.locator(".nav-subscriptions a", { hasText: "Journey Show" });
+    await expect(show(other)).toBeVisible({ timeout: 30_000 });
+    await expect(show(page)).toHaveCount(0);
+    expect(streams).toEqual([200]);
+
+    // No navigation, focus or online event. The page must notice the silence itself.
+    await page.clock.fastForward(70_000);
+    await expect(show(page)).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => streams).toEqual([200, 200]);
+  } finally {
+    await other.close();
+    await page.close();
+    await feeds.stop();
     await proxy.stop();
     await server.stop();
   }

@@ -4,9 +4,10 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "e2e",
-  testMatch: /(journeys|selection|recovery|recovery-key|import|refresh|heads|sessions)\.spec\.ts$/,
+  testMatch: /(journeys|selection|recovery|recovery-key|import|replace|refresh|heads|sessions|export|protocol2)\.spec\.ts$/,
   globalSetup: "./e2e/support/build.ts",
-  timeout: 0, // no time limit on a test; each wait has its own
+  globalTimeout: 780_000,
+  timeout: 0, // each wait has its own deadline
   fullyParallel: false,
   workers: 3,
   reporter: [["list"]],

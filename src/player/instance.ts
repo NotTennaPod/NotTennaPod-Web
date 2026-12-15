@@ -172,15 +172,18 @@ export function startPlayer(sync: Sync): Player {
     seek: (ms) => void player.seek(ms),
   });
   let lastPosition = 0;
+  let lastEpisode: string | undefined;
   player.subscribe(() => {
     const s = player.state;
     session.show(s.mode === "here" ? s.episode : null, s.playing);
-    if (s.mode === "here" && Math.abs(s.position - lastPosition) >= 1000) {
+    if (s.mode === "here" && (lastEpisode !== s.episode?.episode_id || Math.abs(s.position - lastPosition) >= 1000)) {
+      lastEpisode = s.episode?.episode_id;
       lastPosition = s.position;
       session.position(s.position, s.duration, s.rate);
     }
   });
-  followHeads(sync, player);
+  const boot = player.boot();
+  followHeads(sync, player, {}, boot);
   // The speed is a profile setting: another tab's change applies here too.
   window.addEventListener("storage", (e) => {
     if (e.key === `nottennapod:${sync.account}:playback_speed` && e.newValue) player.setRate(Number(e.newValue) || 1);
@@ -191,7 +194,6 @@ export function startPlayer(sync: Sync): Player {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") void player.hidden().then(() => sync.prepare());
   });
-  void player.boot();
   return player;
 }
 
@@ -207,6 +209,7 @@ export function followHeads(
   sync: Pick<Sync, "known" | "revalidate" | "visible">,
   player: Pick<Player, "refresh" | "state" | "viewHead"> & { readonly refreshFailed?: boolean; subscribe?: Player["subscribe"] },
   timers: Pick<ReaderDeps, "setTimeout" | "clearTimeout"> = {},
+  boot?: Promise<void>,
 ): () => void {
   const reader = new Rereader({
     known: () => sync.known.get(),
@@ -220,11 +223,18 @@ export function followHeads(
     failed: () => true,
     ...timers,
   });
+  void boot?.then(() => reader.revalidate());
+  let active = player.state.playing || player.state.busy;
   const offs = [
     sync.known.subscribe(() => reader.known()),
     sync.revalidate.subscribe(() => reader.revalidate()),
     sync.visible.subscribe(() => reader.visible()),
-    ...(player.subscribe ? [player.subscribe(() => reader.visible())] : []),
+    ...(player.subscribe ? [player.subscribe(() => {
+      const wasActive = active;
+      active = player.state.playing || player.state.busy;
+      if (wasActive && !active) reader.revalidate();
+      else reader.visible();
+    })] : []),
   ];
   return () => {
     reader.stop();

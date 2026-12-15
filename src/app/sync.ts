@@ -2,22 +2,25 @@
 // first and pushed in the background; every view shown advances the cursor
 // pushes name and retires what it shows. The heads the server announces (push
 // responses, the event stream, views applied) make displayed views re-read
-// once per newer head; reconnects, focus, online, a recovery and a successor
+// once per newer head; reconnects, focus, visibility, online, recovery and a successor
 // make them revalidate. With the server unreachable, one banner says so and
 // controls wait.
-import { ApiError, get, postKeepalive, refused, request, Unreachable } from "../api/http.ts";
+import { ApiError, get, negotiate, postKeepalive, protocolVersion, refused, request, Unreachable } from "../api/http.ts";
 import type { Counters, Head } from "../api/views.ts";
-import type { EntryRow, Receipt } from "../journal/db.ts";
-import { append, appendAll, entries, installation, lineages, outcomeShown, retire, retireLineage, staleLineage, updateInstallation, type FactBody, type Lineages } from "../journal/journal.ts";
+import { req, tx, type EntryRow, type InstallationRow, type Receipt } from "../journal/db.ts";
+import { ackState, append, appendAll, entries, installation, lineages, outcomeShown, retire, staleLineage, updateInstallation, type AckState, type FactBody, type Lineages } from "../journal/journal.ts";
 import { decodeCursor, defaultBounds, leavingPush, pushAll, type Bounds, type PushResponse } from "../journal/pusher.ts";
 import { jsonBytes } from "../journal/jcs.ts";
-import { nextBackoff } from "../util/backoff.ts";
-import { planSuccessor, retainedEntries, SuccessorBusy, takeSuccessor, type SuccessorRequest } from "../journal/successor.ts";
-import { recover, type RecoveryState, type RecoveryTransport } from "../journal/recovery.ts";
+import { firstBackoffMs, nextBackoff } from "../util/backoff.ts";
+import { discardUnsent } from "../journal/reconnect.ts";
+import type { Summary } from "../journal/changes.ts";
+import { arrive, libraryStores, retainedEntries, SuccessorBusy, takeSuccessor, type SuccessorRequest } from "../journal/successor.ts";
+import { openingOf, recover, type RecoveryState, type RecoveryTransport } from "../journal/recovery.ts";
 import { appVersion, browserName, capabilities, type Session } from "./boot.ts";
 import { reads } from "../api/views.ts";
 import { sameLineage, type HeadLike } from "./heads.ts";
 import { Value } from "../util/value.ts";
+import { realClock, type Clock } from "../util/clock.ts";
 
 export type Connection = "online" | "unreachable";
 
@@ -70,6 +73,63 @@ class SendSmaller extends Error {
  */
 export class NoAnswer extends Error {}
 
+/**
+ * blindBytes is the most a request's body may carry before a request of this
+ * tab's run has been authenticated and lineage-checked by the server
+ * (PROTOCOL §17.20): a larger body is never sent into a refusal.
+ */
+export const blindBytes = 64 << 10;
+
+/**
+ * checkOf is the check before a large push: the push itself with no
+ * operations (and so no secrets), its envelope otherwise unchanged (the
+ * cursor, stamp and consent it presents).
+ */
+export function checkOf(push: Record<string, unknown>): Record<string, unknown> {
+  const { secrets: _, ...envelope } = push;
+  return { ...envelope, operations: [] };
+}
+
+/**
+ * slowBusyMs tells a `server_busy` that came only after the server's own wait
+ * (its push took long: the next batch is halved) from one answered at once (a
+ * fence, a derivation: nothing changes but the wait), PROTOCOL §17.20.
+ */
+export const slowBusyMs = 10_000;
+
+/** ackRereadMs is how often a wait for the acknowledged prefix reads the journal without being woken (a tab that closed between its commit and its notification). */
+export const ackRereadMs = 5_000;
+
+/** Attempt is a sync request in flight (a push, or the push loop's handoff, summary and recovery requests before it): when it began and when its deadline cancels it, on the Sync's clock. */
+export interface Attempt {
+  started: number;
+  deadline: number;
+}
+
+/**
+ * PushEnd is how a push run ended: `run` is its number (Sync.pushRuns when it
+ * began); `stop` is why nothing more could be sent then: a change no request
+ * can carry, a push refused as invalid (with the server's message), the server
+ * busy or limiting, or no answer (the server unreachable, or none by a
+ * request's deadline); null otherwise.
+ */
+export interface PushEnd {
+  run: number;
+  stop: "too_large" | "refused" | "busy" | "unreachable" | null;
+  message?: string;
+}
+
+/**
+ * AckWatch follows a wait for the acknowledged prefix (acknowledgedThrough):
+ * `read` sees each durable read that has not reached the mark, and what it
+ * throws ends the wait with it; `wakeups` registers a read again on the
+ * watcher's own events, and returns its removal.
+ */
+export interface AckWatch {
+  read(state: AckState): void;
+  wakeups?(reread: () => void): () => void;
+}
+
 export class Sync {
   readonly session: Session;
   readonly connection = new Value<Connection>("online");
@@ -91,25 +151,35 @@ export class Sync {
    * within a lineage, and never to a lineage the profile has left.
    */
   readonly known = new Value<HeadLike | null>(null);
-  /** revalidate bumps when displayed views should read again whatever the heads (a reconnect, focus, online, a recovery, a successor). */
+  /** revalidate bumps when displayed views should read again whatever the heads (a reconnect, focus, visibility, online, a recovery, a successor). */
   readonly revalidate = new Value(0);
   /** visible is whether the tab is shown: a hidden tab's views wait, and read once when it shows again. */
   readonly visible = new Value(typeof document === "undefined" || document.visibilityState !== "hidden");
   /** counters are the drawer's counters, from the newest view applied (never an older one of its lineage). */
   readonly counters = new Value<{ head: HeadLike; counters: Counters } | null>(null);
+  /** attempt is this tab's sync request in flight, null between requests. */
+  readonly attempt = new Value<Attempt | null>(null);
+  /** pushEnded is how this tab's last push run ended. */
+  readonly pushEnded = new Value<PushEnd | null>(null);
+  /** log bumps when the Synchronization log may have changed (here or in another tab of the profile). */
+  readonly log = new Value(0);
+  readonly clock: Clock;
+  #runs = 0;
   #shown: Head | undefined;
-  #timer: ReturnType<typeof setTimeout> | undefined;
+  #timer: unknown;
   #running = false;
   #again = false;
   /** #versionCheck: the next push sends again what a server refused as too new (a page load, a reconnect: it may have been updated). */
   #versionCheck = true;
   #backoff = 0;
-  #events: EventSource | undefined;
   #noticeId = 0;
   /** receipts reports each acknowledged action's outcome to whoever waits for it. */
   #receiptWaiters = new Map<string, ((r: Receipt | null) => void)[]>();
   /** #receipts reaches the profile's other tabs: whichever tab pushes a change, its outcome reaches the tab that made it. */
   #receipts: BroadcastChannel | null;
+  /** #acks tells the profile's other tabs that this one committed push results or changed the installation; #ackListeners are this tab's waits for them. */
+  #acks: BroadcastChannel | null;
+  #ackListeners = new Set<() => void>();
 
   #pushDeadline: (bytes: number) => number;
   /**
@@ -126,7 +196,9 @@ export class Sync {
   #batch = 1;
   #bounds: Bounds;
   /** #recoveryBatch is #batch for a restore's recovery uploads: halved after one its deadline cancelled, doubled back after each answered. */
-  #recoveryBatch = defaultBounds.max_operations;
+  #recoveryBatch = 10;
+  /** #checked is whether a request of this tab's run has been authenticated and lineage-checked since the last pause (#probe): until then no body is larger than blindBytes. */
+  #checked = false;
   #recoveryBounds: Bounds;
   /** #prepared is the push a page going away sends (leavingPush), built while the page can read the journal. */
   #prepared: Record<string, unknown> | null = null;
@@ -135,9 +207,10 @@ export class Sync {
   #preparing: Promise<void> | null = null;
   #prepareAgain = false;
 
-  constructor(session: Session, opts: { pushDeadline?: (bytes: number) => number } = {}) {
+  constructor(session: Session, opts: { pushDeadline?: (bytes: number) => number; clock?: Clock } = {}) {
     this.session = session;
     this.#pushDeadline = opts.pushDeadline ?? pushDeadline;
+    this.clock = opts.clock ?? realClock;
     const self = this;
     this.#bounds = {
       ...defaultBounds,
@@ -156,7 +229,16 @@ export class Sync {
       const list = (ev as MessageEvent<{ receipts?: unknown }>).data?.receipts;
       if (!Array.isArray(list)) return;
       for (const r of list as Receipt[]) if (typeof r?.op_id === "string" && typeof r.outcome === "string") this.#deliver(r.op_id, r);
+      // Sent before the other tab commits the receipts: a wait reads again, and counts only what is committed.
+      this.#wakeAcks();
     });
+    this.#acks = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(`nottennapod-acks:${session.account.account_id}`);
+    this.#acks?.addEventListener("message", () => this.#wakeAcks());
+  }
+
+  /** pushRuns counts this tab's push runs begun so far. */
+  get pushRuns(): number {
+    return this.#runs;
   }
 
   get account(): string {
@@ -254,36 +336,33 @@ export class Sync {
    * shown records the head of a view the tab displayed: pushes name it, and it
    * retires what it shows (PROTOCOL §12). The profile's lineage only moves
    * forward: a late view of a lineage it has left (an older epoch, a retired
-   * log) changes nothing.
+   * log) changes nothing. Another epoch of the library is a restore; another
+   * log_id is another library (PROTOCOL §6.3, §17.16).
    */
   async shown(head: Head): Promise<void> {
     const s = this.#shown;
     if (s && s.log_id === head.log_id && s.epoch === head.epoch && s.seq >= head.seq) return;
     this.#shown = head;
-    let restored = false;
+    let moved = false;
     let stale = false;
     let from = "";
-    await updateInstallation(this.session.db, this.account, (r) => {
+    await tx(this.session.db, libraryStores, "readwrite", async (t) => {
+      const store = t.objectStore("installations");
+      const r = (await req(store.get(this.account))) as InstallationRow | undefined;
+      if (!r) throw new Error("journal: no installation");
       if (staleLineage(r, head)) {
         stale = true;
         return;
       }
-      // Another lineage than the one this browser's receipts came from: the
-      // server was restored. Its facts continue under a successor (PROTOCOL §12),
-      // after what it had acknowledged is recovered (§6.11). Both are planned in
-      // this transaction, with the new lineage, so whichever tab or load comes
-      // next finishes them.
-      restored = !!r.lineage && (r.lineage.log_id !== head.log_id || r.lineage.epoch !== head.epoch);
-      retireLineage(r, head);
-      r.cursor = head.cursor;
-      if (restored) planSuccessor(r, { freshNonce: false, recovery: true, head: { cursor: head.cursor, log_id: head.log_id, epoch: head.epoch } });
+      moved = await arrive(t, r, head);
       from = r.install_id;
+      await req(store.put(r));
     });
     if (stale) {
       if (this.#shown === head) this.#shown = s;
       return;
     }
-    if (restored) {
+    if (moved) {
       try {
         await this.successor(false, head, from);
       } catch (e) {
@@ -330,11 +409,54 @@ export class Sync {
    */
   applied(head: Head, counters?: Counters, display = true): void {
     this.#advance(head);
+    if (head.stamp) void this.#keepStamp(head, head.stamp).catch((e: unknown) => console.error("sync: stamp", e));
     const c = this.counters.get();
     if (counters && (!c || !sameLineage(c.head, head) || head.seq > c.head.seq)) {
       this.counters.set({ head: { log_id: head.log_id, epoch: head.epoch, seq: head.seq }, counters });
     }
     if (display) void this.shown(head).catch((e: unknown) => console.error("sync: shown", e));
+  }
+
+  /**
+   * #keepStamp keeps the stamp an accepted view carried (PROTOCOL §17.8): the
+   * pushes present it. A stamp of an older head, or of the same head and no
+   * later than the one kept, is a late answer and changes nothing; a quiet
+   * account's views keep its head and bring later stamps. A fresh stamp ends a
+   * reconnection: changes made from now on push normally (PROTOCOL §17.9).
+   */
+  async #keepStamp(head: Head, stamp: Record<string, unknown>): Promise<void> {
+    let kept = false;
+    await updateInstallation(this.session.db, this.account, (r) => {
+      const k = r.sync_stamp;
+      if (staleLineage(r, head)) return;
+      if (k && sameLineage(k.head, head) && (k.head.seq > head.seq || (k.head.seq === head.seq && !(Number(stamp.time) > Number(k.stamp.time))))) return;
+      r.sync_stamp = { head: { log_id: head.log_id, epoch: head.epoch, seq: head.seq }, stamp };
+      delete r.reconnecting;
+      kept = true;
+    });
+    // A page that goes away from now on presents it too.
+    if (kept) void this.prepare();
+  }
+
+  /** logChanged tells this tab's and the profile's other tabs' views of the Synchronization log that it changed. */
+  logChanged(): void {
+    this.#committed();
+  }
+
+  /**
+   * useServerLibrary is Use the server's library, confirmed (PROTOCOL §17.9):
+   * the unsent changes are pushed with `discard` consent, the views read what
+   * the server has, and the log keeps what was discarded. Null when nothing
+   * was waiting to be sent.
+   */
+  async useServerLibrary(): Promise<Summary | null> {
+    const discarded = await discardUnsent(this.session.db, this.account);
+    this.#committed();
+    this.schedule(0);
+    this.#revalidate();
+    // A page that goes away from now on sends them with their consent too.
+    await this.prepare();
+    return discarded;
   }
 
   /**
@@ -376,6 +498,7 @@ export class Sync {
       return false;
     }
     this.#probe(); // the new installation's first push finds out how the server takes it
+    this.#committed();
     this.#revalidate();
     return true;
   }
@@ -411,10 +534,13 @@ export class Sync {
     if (inst.successor || inst.cursor || !inst.registered) return false;
     const h = head ?? (await this.#answered(undefined, (signal) => reads.summary(signal))).head;
     let done = false;
-    await updateInstallation(this.session.db, this.account, (r) => {
-      if (r.successor || r.cursor || staleLineage(r, h)) return;
-      retireLineage(r, h);
-      r.cursor = h.cursor;
+    await tx(this.session.db, libraryStores, "readwrite", async (t) => {
+      const store = t.objectStore("installations");
+      const r = (await req(store.get(this.account))) as InstallationRow | undefined;
+      if (!r || r.successor || r.cursor || staleLineage(r, h)) return;
+      // The same rule as a view's head: another library's changes are set aside first.
+      await arrive(t, r, h);
+      await req(store.put(r));
       done = true;
     });
     return done;
@@ -432,8 +558,8 @@ export class Sync {
   }
 
   schedule(delay: number): void {
-    if (this.#timer) clearTimeout(this.#timer);
-    this.#timer = setTimeout(() => void this.#push(), delay);
+    if (this.#timer) this.clock.clearTimeout(this.#timer);
+    this.#timer = this.clock.setTimeout(() => void this.#push(), delay);
   }
 
   async #push(): Promise<void> {
@@ -442,6 +568,9 @@ export class Sync {
       return;
     }
     this.#running = true;
+    const run = ++this.#runs;
+    let stop: PushEnd["stop"] = null;
+    let message: string | undefined;
     try {
       // A successor handoff left unfinished goes first, then a recovery after a
       // restore; both resume after a reload (PROTOCOL §12).
@@ -474,7 +603,9 @@ export class Sync {
         this.#versionCheck = false;
       }
       const pushedAs = (await installation(this.session.db, this.account)).install_id;
-      const out = await pushAll(this.session.db, this.account, (body) => this.#send(body), this.#bounds);
+      const out = await pushAll(this.session.db, this.account, (body) => this.#send(body), this.#bounds, () => this.#committed());
+      // After an absence the views read what changed, and bring a fresh stamp (PROTOCOL §17.9).
+      if (out.reconnected) this.#revalidate();
       await this.#fromJournal();
       this.connection.set("online");
       this.late.set(false);
@@ -494,6 +625,7 @@ export class Sync {
       // A change no request to this server can carry stays journaled and counted; it is sent
       // again only when something else asks for a push (a change made, a reconnect, a reload).
       this.unsendable.set(out.stopped === "too_large");
+      if (out.stopped === "too_large") stop = "too_large";
       if (out.stopped === "paused" || out.stopped === "lineage_unknown") {
         this.paused.set(out.stopped);
       } else if (this.paused.get() && !(await installation(this.session.db, this.account)).paused) {
@@ -502,14 +634,16 @@ export class Sync {
       if (out.waiting) this.#retryLater();
       else this.#backoff = 0;
     } catch (e) {
-      this.#failed(e);
+      ({ stop, message } = this.#failed(e));
     } finally {
       this.#running = false;
+      this.pushEnded.set({ run, stop, message });
+      // The run may have changed the installation (a pause, a successor, a recovery): other tabs' waits read it.
+      this.#committed();
       if (this.#again) {
         this.#again = false;
         this.schedule(0);
       }
-      void this.prepare(); // what is left unsent, and what was journaled meanwhile
     }
   }
 
@@ -517,35 +651,49 @@ export class Sync {
    * #failed takes what a sync request failed with (the push loop's, or a
    * successor a view's restore started), says so where a person should know,
    * and has the push loop ask again: whatever failed, sync always resumes by
-   * itself.
+   * itself. It returns why nothing more could be sent then (PushEnd).
    */
-  #failed(e: unknown): void {
+  #failed(e: unknown): Pick<PushEnd, "stop" | "message"> {
     if (e instanceof Unreachable) {
       this.connection.set("unreachable");
       this.late.set(false);
       this.#probe();
       this.#retryLater();
+      return { stop: "unreachable" };
     } else if (e instanceof SendSmaller) {
       if (e.late) this.late.set(true);
       this.schedule(0); // at once, smaller: a deadline's time is spent already
     } else if (e instanceof NoAnswer) {
-      // Nothing smaller to send: the server is slow, so wait before asking again.
+      // Nothing smaller to send: the server is slow, not gone. The same request goes again after a
+      // short fixed wait, never in a loop, and the wait does not grow (PROTOCOL §17.20).
       this.connection.set("online");
       this.late.set(true);
+      this.schedule(firstBackoffMs);
+      return { stop: "unreachable" };
+    } else if (e instanceof ApiError && e.status === 426) {
+      // The account needs a newer protocol than this tab spoke (PROTOCOL §17.1): ask the server again which it speaks.
+      this.connection.set("online");
+      this.paused.set("version_unsupported");
+      void negotiate().catch(() => {});
+      this.#probe();
       this.#retryLater();
+      return { stop: "busy" };
     } else if (e instanceof ApiError && (e.code === "server_busy" || e.code === "rate_limited")) {
       // A server at work: no failure, nothing to show; asked again when it says.
       this.connection.set("online");
       this.schedule((e.retryAfter ?? 5) * 1000);
+      return { stop: "busy" };
     } else if (e instanceof ApiError && e.status === 400) {
       // A refusal that will not pass by itself: say so, keep the changes, and try again later.
       this.connection.set("online");
       this.refused.set(e.message);
       this.#retryLater();
+      return { stop: "refused", message: e.message };
     } else {
       this.#probe();
       this.#retryLater();
     }
+    return { stop: null };
   }
 
   /**
@@ -557,28 +705,47 @@ export class Sync {
    */
   async #send(body: Record<string, unknown>): Promise<PushResponse> {
     const sent = (body.operations as unknown[]).length;
+    const started = this.clock.now();
     try {
-      const r = await this.#answered(body, (signal) => request<PushResponse>("POST", "/v1/push", body, signal));
-      this.#batch = Math.min(defaultBounds.max_operations, this.#batch * 2);
+      const r = await this.#answered(body, (signal) => request<PushResponse>("POST", "/v1/push", body, signal), () => this.#send(checkOf(body)));
+      this.#checked = true;
+      // A check carries nothing, so it grows no batch.
+      if (sent > 0) this.#batch = Math.min(defaultBounds.max_operations, this.#batch * 2);
       return this.#received(r);
     } catch (e) {
+      // An absence answer comes after the lineage checks (PROTOCOL §17.9): the server has checked this run.
+      if (e instanceof ApiError && e.code === "history_expired") this.#checked = true;
       const tooLarge = e instanceof ApiError && e.status === 413 && sent > 1;
       const late = e instanceof NoAnswer && sent > 1;
-      if (tooLarge || late || (e instanceof ApiError && e.code === "server_busy" && sent > 1)) this.#batch = Math.max(1, Math.floor(sent / 2));
+      if (tooLarge || late || (this.#slowBusy(e, started) && sent > 1)) this.#batch = Math.max(1, Math.floor(sent / 2));
       if (tooLarge || late) throw new SendSmaller(tooLarge ? "push: too large for the server" : "push: no answer in time", late);
       throw e;
     }
+  }
+
+  /** #slowBusy tells a `server_busy` that came only after the server's own wait (PROTOCOL §17.20): the batch that met it is halved. */
+  #slowBusy(e: unknown, started: number): boolean {
+    return e instanceof ApiError && e.code === "server_busy" && this.clock.now() - started >= slowBusyMs;
   }
 
   /**
    * #answered runs one sync request under the push deadline for its body
    * (pushDeadline): unanswered by then, it is cancelled and is NoAnswer, so
    * no request holds the push loop however a connection stalls. Any answer
-   * from the server (a success, busy, a refusal) ends `late`.
+   * from the server (a success, busy, a refusal) ends `late`. A body over
+   * blindBytes waits until the server has authenticated and checked this run:
+   * `check` first sends the smallest request of the same kind, so a large body
+   * is never sent into a 401 or 409 (PROTOCOL §17.20). Protocol 2 only.
    */
-  async #answered<T>(body: unknown, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  async #answered<T>(body: unknown, run: (signal: AbortSignal) => Promise<T>, check?: () => Promise<unknown>): Promise<T> {
+    // The check is protocol 2's (PROTOCOL §17.20): a protocol-1 server is sent every body as it always was.
+    if (!this.#checked && check && protocolVersion() >= 2 && body !== undefined && jsonBytes(body) > blindBytes) await check();
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), this.#pushDeadline(body === undefined ? 0 : jsonBytes(body)));
+    const ms = this.#pushDeadline(body === undefined ? 0 : jsonBytes(body));
+    const started = this.clock.now();
+    const attempt: Attempt = { started, deadline: started + ms };
+    this.attempt.set(attempt);
+    const timer = this.clock.setTimeout(() => ac.abort(), ms);
     try {
       const r = await run(ac.signal);
       this.late.set(false);
@@ -588,26 +755,45 @@ export class Sync {
       if (e instanceof ApiError) this.late.set(false);
       throw e;
     } finally {
-      clearTimeout(timer);
+      this.clock.clearTimeout(timer);
+      if (this.attempt.get() === attempt) this.attempt.set(null);
     }
   }
 
   /**
+   * #recoveryCheck is a recovery's check before a large body: its opening
+   * again, a request of its own kind that is never checked for absence or
+   * sent through the push loop (PROTOCOL §17.9, §17.20).
+   */
+  async #recoveryCheck(): Promise<void> {
+    const inst = await installation(this.session.db, this.account);
+    if (inst.recovery) await this.#recoveryApi.snapshot(openingOf(inst));
+  }
+
+  /**
    * #recoveryApi is the server's recovery API (PROTOCOL §6.11), each request
-   * under its deadline. An upload of several entries unanswered is sent again
-   * at once with fewer; one answered grows the batch back. A busy answer keeps
-   * the batch: the same upload repeated waits for the derivation still running.
+   * under its deadline. Its first upload is small (at most 10 entries), and
+   * an upload of several entries unanswered is sent again at once with fewer;
+   * one answered grows the batch back. A busy answer that came only after the
+   * server's own wait halves the next batch too; one answered at once keeps it:
+   * the same upload repeated waits for the derivation still running.
    */
   readonly #recoveryApi: RecoveryTransport = {
-    snapshot: (body) => this.#answered(body, (signal) => request("POST", "/v1/snapshot", body, signal)),
-    inventory: (body) => this.#answered(body, (signal) => request("POST", "/v1/sync/recovery/inventory", body, signal)),
+    snapshot: async (body) => {
+      const r = await this.#answered(body, (signal) => request("POST", "/v1/snapshot", body, signal));
+      this.#checked = true;
+      return r;
+    },
+    inventory: (body) => this.#answered(body, (signal) => request("POST", "/v1/sync/recovery/inventory", body, signal), () => this.#recoveryCheck()),
     upload: async (body) => {
       const sent = (body.entries as unknown[]).length;
+      const started = this.clock.now();
       try {
-        const r = await this.#answered(body, (signal) => request<Awaited<ReturnType<RecoveryTransport["upload"]>>>("POST", "/v1/sync/recovery/upload", body, signal));
+        const r = await this.#answered(body, (signal) => request<Awaited<ReturnType<RecoveryTransport["upload"]>>>("POST", "/v1/sync/recovery/upload", body, signal), () => this.#recoveryCheck());
         this.#recoveryBatch = Math.min(defaultBounds.max_operations, this.#recoveryBatch * 2);
         return r;
       } catch (e) {
+        if (this.#slowBusy(e, started) && sent > 1) this.#recoveryBatch = Math.max(1, Math.floor(sent / 2));
         if (!(e instanceof NoAnswer) || sent <= 1) throw e;
         this.#recoveryBatch = Math.max(1, Math.floor(sent / 2));
         throw new SendSmaller("recovery: no answer in time", true);
@@ -616,9 +802,15 @@ export class Sync {
     finish: (body) => this.#answered(body, (signal) => request("POST", "/v1/sync/recovery/finish", body, signal)),
   };
 
-  /** #probe makes the next push one fact: the first after the connection returns, a failure, a successor or a pause. */
+  /**
+   * #probe makes the next push one fact, and the next request's body small
+   * until the server has checked this run again (#checked): the first after
+   * the connection returns, a failure, a successor or a pause (PROTOCOL §17.20).
+   */
   #probe(): void {
     this.#batch = 1;
+    this.#recoveryBatch = Math.min(this.#recoveryBatch, 10);
+    this.#checked = false;
   }
 
   /**
@@ -688,6 +880,89 @@ export class Sync {
     return r;
   }
 
+  /** #committed tells this tab's waits and the profile's other tabs that push results or the installation were committed. */
+  #committed(): void {
+    this.#acks?.postMessage({ committed: true });
+    this.#wakeAcks();
+  }
+
+  /**
+   * #wakeAcks follows a commit to the journal, in this tab or another: the
+   * waits read it, and the departure's push is prepared again from it, so a
+   * page that goes away never sends what the journal no longer holds as it
+   * was (an acknowledged fact, or a change without the consent Use the
+   * server's library gave it).
+   */
+  #wakeAcks(): void {
+    for (const l of [...this.#ackListeners]) l();
+    this.log.set(this.log.get() + 1);
+    void this.prepare();
+  }
+
+  /**
+   * acknowledgedThrough resolves once the installation installId has every
+   * slot up to mark acknowledged (its contiguous prefix, PROTOCOL §12),
+   * whichever of the profile's tabs pushed them. It reads the durable journal:
+   * at once, after each commit of push results in any tab (notified after the
+   * commit), when another tab's receipts arrive, and every ackRereadMs; never
+   * from a receipt not yet committed. An abort of signal rejects with its reason.
+   */
+  acknowledgedThrough(installId: string, mark: number, signal: AbortSignal, watch?: AckWatch): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let ended = false;
+      let reading = false;
+      let again = false;
+      let timer: unknown;
+      const offs: (() => void)[] = [];
+      const end = (e?: unknown, failed = false) => {
+        if (ended) return;
+        ended = true;
+        this.clock.clearTimeout(timer);
+        for (const off of offs) off();
+        if (failed) reject(e);
+        else resolve();
+      };
+      const read = async (): Promise<void> => {
+        if (ended) return;
+        if (reading) {
+          again = true;
+          return;
+        }
+        reading = true;
+        try {
+          do {
+            again = false;
+            const s = await ackState(this.session.db, this.account, installId, mark);
+            if (ended) return;
+            if (s.inst.install_id === installId && s.inst.acked_install_seq >= mark) return end();
+            watch?.read(s);
+          } while (again && !ended);
+        } catch (e) {
+          end(e, true);
+        } finally {
+          reading = false;
+        }
+      };
+      const wake = () => void read();
+      const backstop = () => {
+        timer = this.clock.setTimeout(() => {
+          backstop();
+          wake();
+        }, ackRereadMs);
+      };
+      if (signal.aborted) return end(signal.reason, true);
+      const abort = () => end(signal.reason, true);
+      signal.addEventListener("abort", abort, { once: true });
+      offs.push(() => signal.removeEventListener("abort", abort));
+      // Subscribed first, then read: a commit between the two is read.
+      this.#ackListeners.add(wake);
+      offs.push(() => this.#ackListeners.delete(wake));
+      if (watch?.wakeups) offs.push(watch.wakeups(wake));
+      backstop();
+      wake();
+    });
+  }
+
   #retryLater(): void {
     this.#backoff = nextBackoff(this.#backoff);
     this.schedule(this.#backoff);
@@ -697,12 +972,35 @@ export class Sync {
   start(): () => void {
     this.schedule(0);
     let opened = false;
-    const changed = (ev: Event) => this.heard(String((ev as MessageEvent).data));
+    let stream: EventSource | undefined;
+    let timer: unknown;
     const open = () => {
-      this.#events?.close();
+      stream?.close();
       const es = new EventSource("/v1/events");
-      es.addEventListener("changed", changed);
+      stream = es;
+      // One timer for the current stream, either its silence deadline or a
+      // delayed retry after it closed. A session check may outlive this tab.
+      const retry = (delay: number) => {
+        if (stream !== es) return;
+        this.clock.clearTimeout(timer);
+        timer = this.clock.setTimeout(open, delay);
+      };
+      const watch = () => {
+        this.clock.clearTimeout(timer);
+        timer = this.clock.setTimeout(() => {
+          // Two 25 s heartbeats missed. Read even if reopening also stalls.
+          this.#revalidate();
+          open();
+        }, 60_000);
+      };
+      watch();
+      es.addEventListener("heartbeat", watch);
+      es.addEventListener("changed", (ev) => {
+        watch();
+        this.heard(String((ev as MessageEvent).data));
+      });
       es.addEventListener("open", () => {
+        watch();
         this.connection.set("online");
         // A reconnect may have missed events: views revalidate. The first
         // opening needs none: the views are reading, and its first event
@@ -710,6 +1008,7 @@ export class Sync {
         // meanwhile: pushes it paused as too new are tried again.
         if (opened) {
           this.#revalidate();
+          void negotiate().catch(() => {});
           this.#versionCheck = true;
           this.#probe();
           this.schedule(0);
@@ -721,20 +1020,20 @@ export class Sync {
         // transition, with the player's last save first; one still valid for this
         // account (rebound to this browser's successor installation) only needs a new stream.
         es.close();
+        this.clock.clearTimeout(timer);
         get<{ account?: { account_id: string } }>("/v1/session").then(
-          (who) => (who.account?.account_id === this.account ? setTimeout(open, 1000) : refused()),
+          (who) => (who.account?.account_id === this.account ? retry(1000) : refused()),
           (e: unknown) => {
             // A 401 is the http layer's sign-out; a 403 (a disabled account) is a refusal
             // as final, so it takes the same transition. Anything else may pass: try again.
             if (e instanceof ApiError && e.status === 403) refused();
-            else if (!(e instanceof ApiError && e.status === 401)) setTimeout(open, 5000);
+            else if (!(e instanceof ApiError && e.status === 401)) retry(5000);
           },
         );
       });
       es.addEventListener("error", () => {
-        if (es.readyState === EventSource.CLOSED) setTimeout(open, 5000);
+        if (es.readyState === EventSource.CLOSED) retry(5000);
       });
-      this.#events = es;
     };
     open();
     const focus = () => {
@@ -748,19 +1047,28 @@ export class Sync {
       this.schedule(0);
     };
     window.addEventListener("online", online);
-    const visibility = () => this.visible.set(document.visibilityState !== "hidden");
+    const visibility = () => {
+      const visible = document.visibilityState !== "hidden";
+      // Ask while still hidden so a pending hint and this refresh share a read.
+      if (visible && !this.visible.get()) this.#revalidate();
+      this.visible.set(visible);
+    };
     document.addEventListener("visibilitychange", visibility);
     const leaving = () => this.leaving();
     window.addEventListener("pagehide", leaving);
     return () => {
       this.#receipts?.close();
       this.#receipts = null;
-      this.#events?.close();
+      this.#acks?.close();
+      this.#acks = null;
+      this.clock.clearTimeout(timer);
+      stream?.close();
+      stream = undefined;
       window.removeEventListener("focus", focus);
       window.removeEventListener("online", online);
       document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("pagehide", leaving);
-      if (this.#timer) clearTimeout(this.#timer);
+      if (this.#timer) this.clock.clearTimeout(this.#timer);
     };
   }
 }
