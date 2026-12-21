@@ -253,3 +253,21 @@ test("a late view of a lineage the profile left changes nothing: no successor, a
   for (const t of [a, b]) t.schedule(1_000_000);
   server = null;
 });
+
+test("fresh views while another tab has unsent changes preserve the last full sync across reloads", async () => {
+  const p = await profile();
+  const a = await p.tab();
+  const b = await p.tab();
+  a.applied({ ...head, cursor, stamp: { time: 1 } }, undefined, false);
+  await until(() => !!a.fullySyncedAt.get());
+  const last = a.fullySyncedAt.get();
+  await made(a);
+  b.applied({ ...head, cursor, stamp: { time: 2 } }, undefined, false);
+  await until(async () => (await installation(p.db, p.account)).sync_stamp?.stamp.time === 2);
+  const reloaded = await p.tab();
+  assert.equal(reloaded.fullySyncedAt.get(), last);
+  a.schedule(0);
+  await until(() => a.pending.get() === 0);
+  a.applied({ ...head, cursor, stamp: { time: 3 } }, undefined, false);
+  await until(() => a.fullySyncedAt.get()! > last!);
+});

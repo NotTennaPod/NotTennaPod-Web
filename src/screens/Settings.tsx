@@ -6,12 +6,13 @@
 // the administrators' account management (PROTOCOL §5 API) and service page
 // (backups, with Back up now, and the recovery key).
 import { useEffect, useRef, useState } from "preact/hooks";
-import { t, w, wp } from "../i18n.ts";
+import { plural, t, w, wp } from "../i18n.ts";
 import { ApiError, get, post, protocolVersion, request } from "../api/http.ts";
 import { liveDevices, reads, type Installation } from "../api/views.ts";
 import { signOut } from "../app/boot.ts";
 import { useSync } from "../app/context.ts";
 import { useView, useValue } from "../app/useView.ts";
+import { Icon } from "../ui/Icon.tsx";
 import { Confirm, Loading, Menu, Toolbar } from "../ui/components.tsx";
 import { ImportProgress, useImportJob } from "../ui/ImportProgress.tsx";
 import { detach as detachImport } from "../app/importJob.ts";
@@ -27,7 +28,71 @@ import { unsentFacts } from "../journal/reconnect.ts";
 import { summarize, type Summary } from "../journal/changes.ts";
 
 function Devices({ devices, onChange }: { devices: Installation[]; onChange: () => void }) {
+  const sync = useSync();
+  const last = useValue(sync.fullySyncedAt);
+  const pending = useValue(sync.pending);
+  const paused = useValue(sync.paused);
+  const refused = useValue(sync.refused);
+  const large = useValue(sync.unsendable);
+  const offline = useValue(sync.connection) === "unreachable";
+  const late = useValue(sync.late);
   const [removing, setRemoving] = useState<Installation>();
+  // Another device can catch up without advancing the account head.
+  const reload = useRef(onChange);
+  reload.current = onChange;
+  // After the page was hidden or the computer slept, the stored time says nothing until the next minute's look.
+  const looked = useRef(Date.now());
+  const away = () => Date.now() - looked.current > 120000;
+  const [woke, setWoke] = useState(false);
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!sync.visible.get()) return;
+      setWoke(away());
+      looked.current = Date.now();
+      tick((n) => n + 1);
+      reload.current();
+    }, 60000);
+    return () => clearInterval(timer);
+  }, [sync]);
+
+  function status(d: Installation) {
+    const sent = d.sync_status;
+    const local = d.current;
+    if (!local && sent === undefined && !d.last_synced_at) {
+      return <span class="secondary">{w("last_seen", formatAbbrev(d.last_seen_at))}</span>;
+    }
+    const time = local ? last ?? d.last_synced_at : sent?.sent_at ?? d.last_synced_at;
+    const age = Date.now() - (time ?? 0);
+    const blocked = local && (paused || refused || large);
+    const recent = age >= 0 && age < (local ? 15 * 60 : 24 * 3600) * 1000;
+    const green = recent && !blocked;
+    const when = time ? new Date(time).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "";
+    const detail = !time ? t("ntp_server_never_synced")
+      : !local ? w("up_to_date", when)
+      : t("ntp_server_last_synchronized", when);
+    let reason = "";
+    if (local) {
+      if (paused) reason = t("ntp_server_status_paused_title");
+      else if (refused) reason = t("ntp_server_attention_rejected_title");
+      else if (large) reason = t("ntp_server_change_too_large");
+      else if (offline) reason = w("server_unreachable");
+      else if (late) reason = t("ntp_server_status_no_answer_sum");
+      else if (pending) reason = plural("ntp_server_unsent_changes", pending);
+      else if (!recent) reason = t("ntp_server_syncing");
+    } else if (!green && sent && !sent.at_head) reason = w("newer_changes");
+    else if (time && age >= 24 * 3600000) reason = w("stale_device");
+    if (local && !green && !blocked && protocolVersion() >= 2 && (last === null || woke || away())) return <span class="secondary">{t("ntp_server_checking")}</span>;
+    return (
+      <>
+        <span class="device-sync">
+          <span class={green ? "synced" : "behind"}><Icon name={green ? "check" : "close"} size={20} /></span>
+          {t(green ? "ntp_server_synced" : "ntp_server_not_synced")}
+        </span>
+        <span class="secondary">{[detail, reason].filter(Boolean).join(" · ")}</span>
+      </>
+    );
+  }
   return (
     <section class="settings-group">
       <h2>{w("devices_label")}</h2>
@@ -36,8 +101,7 @@ function Devices({ devices, onChange }: { devices: Installation[]; onChange: () 
           <li key={d.install_id}>
             <span>
               <strong>{d.current ? `${d.name} (${w("this_browser")})` : d.name}</strong>
-              <br />
-              <span class="secondary">{w("last_seen", formatAbbrev(d.last_seen_at))}</span>
+              {status(d)}
             </span>
             {!d.current && (
               <button class="text-button" onClick={() => setRemoving(d)}>
@@ -47,6 +111,7 @@ function Devices({ devices, onChange }: { devices: Installation[]; onChange: () 
           </li>
         ))}
       </ul>
+      {liveDevices(devices).some((d) => !d.current) && <p class="secondary">{w("device_status_note")}</p>}
       {removing && (
         <Confirm
           title={w("revoke_device")}

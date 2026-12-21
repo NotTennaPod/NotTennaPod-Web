@@ -4,7 +4,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "e2e",
-  testMatch: /(journeys|selection|recovery|recovery-key|import|replace|refresh|heads|sessions|export|protocol2)\.spec\.ts$/,
+  testMatch: /(journeys|selection|recovery|recovery-key|import|replace|refresh|heads|sessions|export|settings|protocol2)\.spec\.ts$/,
   globalSetup: "./e2e/support/build.ts",
   globalTimeout: 780_000,
   timeout: 0, // each wait has its own deadline

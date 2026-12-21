@@ -133,6 +133,7 @@ export interface AckWatch {
 export class Sync {
   readonly session: Session;
   readonly connection = new Value<Connection>("online");
+  readonly fullySyncedAt = new Value<number | null>(null);
   readonly pending = new Value(0);
   readonly waiting = new Value<string[] | null>(null); // dependency_missing (PROTOCOL §12)
   readonly paused = new Value<string | null>(null);
@@ -209,6 +210,7 @@ export class Sync {
 
   constructor(session: Session, opts: { pushDeadline?: (bytes: number) => number; clock?: Clock } = {}) {
     this.session = session;
+    this.fullySyncedAt.set(session.installation?.fully_synced_at ?? null);
     this.#pushDeadline = opts.pushDeadline ?? pushDeadline;
     this.clock = opts.clock ?? realClock;
     const self = this;
@@ -426,14 +428,19 @@ export class Sync {
    */
   async #keepStamp(head: Head, stamp: Record<string, unknown>): Promise<void> {
     let kept = false;
-    await updateInstallation(this.session.db, this.account, (r) => {
+    const row = await updateInstallation(this.session.db, this.account, (r) => {
       const k = r.sync_stamp;
       if (staleLineage(r, head)) return;
       if (k && sameLineage(k.head, head) && (k.head.seq > head.seq || (k.head.seq === head.seq && !(Number(stamp.time) > Number(k.stamp.time))))) return;
       r.sync_stamp = { head: { log_id: head.log_id, epoch: head.epoch, seq: head.seq }, stamp };
+      // Slot allocation and acknowledgement are serialized across tabs in this same store.
+      if (r.next_install_seq === r.acked_install_seq + 1 && !r.paused && !r.successor && (!r.recovery || r.recovery.finished)) {
+        r.fully_synced_at = this.clock.now();
+      }
       delete r.reconnecting;
       kept = true;
     });
+    this.fullySyncedAt.set(row.fully_synced_at ?? 0);
     // A page that goes away from now on presents it too.
     if (kept) void this.prepare();
   }

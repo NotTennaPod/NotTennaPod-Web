@@ -95,6 +95,8 @@ export interface Installation {
   last_seen_at: number;
   /** last_synced_at is when the installation last acknowledged a synchronization (PROTOCOL §17.8); absent or null: never. */
   last_synced_at?: number | null;
+  /** The latest response sent at a head, even before a later request confirms receipt. */
+  sync_status?: { at_head: boolean; sent_at: number } | null;
   revoked: boolean;
   superseded: boolean;
   current: boolean;

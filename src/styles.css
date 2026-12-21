@@ -927,6 +927,19 @@ input {
   font: inherit;
 }
 
+.device-sync {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-block: 3px;
+}
+
+.device-sync .synced { color: light-dark(#137333, #81c995); }
+.device-sync .behind { color: light-dark(#b3261e, #ffb4ab); }
+.device-sync svg { display: block; }
+.device-list li > span { overflow-wrap: anywhere; }
+.device-list li strong { display: block; }
+
 .device-list li {
   display: flex;
   align-items: center;

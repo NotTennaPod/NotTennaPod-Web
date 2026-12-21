@@ -42,6 +42,8 @@ export interface InstallationRow {
    * (PROTOCOL §17.8): opaque, presented unchanged on pushes, kept across successors.
    */
   sync_stamp?: { head: { log_id: string; epoch: number; seq: number }; stamp: Record<string, unknown> };
+  /** Time a current view arrived with no unacknowledged changes in this profile. */
+  fully_synced_at?: number;
   /**
    * reconnecting is a reconnection under way (PROTOCOL §17.9): from a `history_expired` answer
    * until a view brings a fresh stamp, every unsent change pushes with `merge` consent.
