@@ -140,8 +140,7 @@ async function favoriteIsBack(page: Page, titles = ["Restored episode 1"]): Prom
 }
 
 for (const recovery of ["open", "ended by the owner"] as const) {
-  test(`a change acknowledged after the backup comes back after a restore, with its receipt, and the browser stays logged in (the server's recovery ${recovery})`, async ({ page, browserName }) => {
-    test.skip(browserName !== "chromium", "the recovery logic is the same in every engine");
+  test(`a change acknowledged after the backup comes back after a restore, with its receipt, and the browser stays logged in (the server's recovery ${recovery})`, async ({ page }) => {
     const server = await startServer();
     const feed = await restoredShow();
     try {
@@ -212,8 +211,7 @@ for (const recovery of ["open", "ended by the owner"] as const) {
   });
 }
 
-test("a browser that logged out after the backup logs in again after a restore, its earlier login stays refused, and its change comes back", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "the recovery logic is the same in every engine");
+test("a browser that logged out after the backup logs in again after a restore, its earlier login stays refused, and its change comes back", async ({ page }) => {
   const server = await startServer();
   const feed = await restoredShow();
   try {
@@ -246,8 +244,7 @@ test("a browser that logged out after the backup logs in again after a restore, 
   }
 });
 
-test("a browser that changed its password after the backup stays signed in after a restore with the current password, and its change comes back", async ({ page, browser, browserName }) => {
-  test.skip(browserName !== "chromium", "the recovery logic is the same in every engine");
+test("a browser that changed its password after the backup stays signed in after a restore with the current password, and its change comes back", async ({ page, browser }) => {
   const server = await startServer();
   const feed = await restoredShow();
   const newPassword = "another horse battery";
@@ -291,8 +288,7 @@ test("a browser that changed its password after the backup stays signed in after
   }
 });
 
-test("a change the restored server can no longer place, its history compacted once the owner ended the recovery, is sent again and merged, by a browser whose session expired before the restore", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "the recovery logic is the same in every engine");
+test("a change the restored server can no longer place, its history compacted once the owner ended the recovery, is sent again and merged, by a browser whose session expired before the restore", async ({ page }) => {
   const server = await startServer();
   const feed = await restoredShow();
   try {
@@ -358,8 +354,7 @@ test("a change the restored server can no longer place, its history compacted on
   }
 });
 
-test("a browser another device removed after the backup stays out after a restore, and the one that removed it stays signed in", async ({ page, browser, browserName }) => {
-  test.skip(browserName !== "chromium", "the recovery logic is the same in every engine");
+test("a browser another device removed after the backup stays out after a restore, and the one that removed it stays signed in", async ({ page, browser }) => {
   const server = await startServer();
   const other = await browser.newContext();
   try {
@@ -412,8 +407,7 @@ test("a browser another device removed after the backup stays out after a restor
   }
 });
 
-test("three phones and an open page recover together after a restore, and the page recovers without being reloaded", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "the recovery logic is the same in every engine");
+test("three phones and an open page recover together after a restore, and the page recovers without being reloaded", async ({ page }) => {
   const server = await startServer();
   const feed = await restoredShow(4);
   try {
@@ -463,8 +457,7 @@ async function restoreFrom(server: RunningServer, backup: string, args: string[]
   await server.resume(args);
 }
 
-test("a change no upload request can carry back stays in this browser, and Diagnostics lists it", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "the recovery logic is the same in every engine");
+test("a change no upload request can carry back stays in this browser, and Diagnostics lists it", async ({ page }) => {
   const server = await startServer();
   const feed = createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "application/rss+xml" });

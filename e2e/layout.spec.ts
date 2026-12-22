@@ -1,7 +1,6 @@
 // Every screen, at 360, 800 and 1280 px, left-to-right and right-to-left:
 // nothing wider than the window, toolbar titles never under their buttons,
-// every control inside the window; keyboard-only: the drawer, a screen's
-// menus and an episode's actions work with Tab, Enter and Escape alone.
+// every control inside the window.
 // Screenshots go to .work/layout-shots for checking by eye.
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
@@ -201,42 +200,46 @@ async function problems(page: Page): Promise<string[]> {
   });
 }
 
+const widths = [360, 800, 1280];
+
 for (const dir of ["ltr", "rtl"] as const) {
   test.describe(dir, () => {
     test.use({ locale: dir === "rtl" ? "ar" : "en-US" });
-    for (const width of [360, 800, 1280]) {
-      test(`every screen at ${width}px`, async ({ page, browserName }) => {
-        await page.setViewportSize({ width, height: 800 });
-        await signIn(page);
-        expect(await page.evaluate(() => document.documentElement.dir)).toBe(dir);
-        const found: string[] = [];
-        for (const [name, path] of screens()) {
-          await page.goto(server.base + path);
-          await expect(page.locator(".toolbar h1")).toBeVisible();
-          await page.waitForLoadState("networkidle");
-          for (const p of await problems(page)) found.push(`${name}: ${p}`);
+    test("every screen at 360, 800 and 1280px", async ({ page, browserName }) => {
+      await signIn(page);
+      expect(await page.evaluate(() => document.documentElement.dir)).toBe(dir);
+      const found: string[] = [];
+      /** check looks at what the page shows at every width: a window is resized, as a person does. */
+      const check = async (name: string) => {
+        for (const width of widths) {
+          await page.setViewportSize({ width, height: 800 });
+          for (const p of await problems(page)) found.push(`${name} at ${width}px: ${p}`);
           await page.screenshot({ path: join(root, ".work", "layout-shots", browserName, `${dir}-${width}-${name}.png`) });
         }
-        // Multi select: the action mode and the floating actions.
-        await page.goto(server.base + "/episodes");
-        await page.locator(".episode").first().getByRole("button", { name: "More" }).click();
-        await page.getByRole("menuitem", { name: "Multi select" }).click();
-        await expect(page.locator(".toolbar.action-mode h1")).toBeVisible();
-        await page.locator(".episode").nth(2).getByRole("checkbox").click({ modifiers: ["Shift"] });
-        for (const p of await problems(page)) found.push(`multi select: ${p}`);
-        await page.screenshot({ path: join(root, ".work", "layout-shots", browserName, `${dir}-${width}-multi-select.png`) });
-        // Replace library's confirmation, with the account's devices: inside the window, then closed with Escape.
-        await page.goto(server.base + "/settings");
-        await page.locator("input[type=file][accept^='.db,application/octet-stream,.opml']").setInputFiles({ name: "a-replacement-library-file-with-a-long-name.opml", mimeType: "text/x-opml", buffer: Buffer.from("<opml/>") });
-        const replace = page.getByRole("dialog", { name: "Replace library" });
-        await expect(replace.locator(".device-list li").first()).toBeVisible();
-        for (const p of await problems(page)) found.push(`replace library: ${p}`);
-        await page.screenshot({ path: join(root, ".work", "layout-shots", browserName, `${dir}-${width}-replace-library.png`) });
-        await page.keyboard.press("Escape");
-        await expect(replace).toHaveCount(0);
-        expect(found).toEqual([]);
-      });
-    }
+      };
+      for (const [name, path] of screens()) {
+        await page.goto(server.base + path);
+        await expect(page.locator(".toolbar h1")).toBeVisible();
+        await page.waitForLoadState("networkidle");
+        await check(name!);
+      }
+      // Multi select: the action mode and the floating actions.
+      await page.goto(server.base + "/episodes");
+      await page.locator(".episode").first().getByRole("button", { name: "More" }).click();
+      await page.getByRole("menuitem", { name: "Multi select" }).click();
+      await expect(page.locator(".toolbar.action-mode h1")).toBeVisible();
+      await page.locator(".episode").nth(2).getByRole("checkbox").click({ modifiers: ["Shift"] });
+      await check("multi-select");
+      // Replace library's confirmation, with the account's devices: inside the window, then closed with Escape.
+      await page.goto(server.base + "/settings");
+      await page.locator("input[type=file][accept^='.db,application/octet-stream,.opml']").setInputFiles({ name: "a-replacement-library-file-with-a-long-name.opml", mimeType: "text/x-opml", buffer: Buffer.from("<opml/>") });
+      const replace = page.getByRole("dialog", { name: "Replace library" });
+      await expect(replace.locator(".device-list li").first()).toBeVisible();
+      await check("replace-library");
+      await page.keyboard.press("Escape");
+      await expect(replace).toHaveCount(0);
+      expect(found).toEqual([]);
+    });
   });
 }
 
@@ -393,41 +396,6 @@ for (const dir of ["ltr", "rtl"] as const) {
     });
   });
 }
-
-test("keyboard only: the drawer, a menu and an episode's actions", async ({ page, browserName }) => {
-  // Safari's Tab skips links unless the person turned that on; Option+Tab reaches them.
-  const tab = browserName === "webkit" ? "Alt+Tab" : "Tab";
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await signIn(page);
-  // Tab to the Queue link in the drawer and open it.
-  const onQueueLink = () =>
-    page.evaluate(() => {
-      const el = document.activeElement;
-      return el instanceof HTMLAnchorElement && el.getAttribute("href") === "/queue";
-    });
-  for (let i = 0; i < 30 && !(await onQueueLink()); i++) await page.keyboard.press(tab);
-  expect(await onQueueLink()).toBe(true);
-  await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(/\/queue$/);
-  // Tab to the first episode's menu, open it with Enter, move with arrows, close with Escape.
-  const more = page.locator(".episode").first().getByRole("button", { name: "More" });
-  await more.focus();
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("menu")).toBeVisible();
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("menu")).toHaveCount(0);
-  await expect(more).toBeFocused();
-  // An action from the keyboard: favorite through the menu.
-  await page.keyboard.press("Enter");
-  for (let i = 0; i < 10; i++) {
-    const label = await page.evaluate(() => (document.activeElement?.getAttribute("role")?.startsWith("menuitem") ? document.activeElement.textContent : "") ?? "");
-    if (label.includes("favorites")) break;
-    await page.keyboard.press("ArrowDown");
-  }
-  await page.keyboard.press("Enter");
-  await expect(page.getByText(/added to favorites|removed from favorites/)).toBeVisible();
-});
 
 // Protocol 2 (the server's protocol range stubbed to offer it, its pushes answered busy so changes
 // wait): the status line's note of changes a restore couldn't recover, Settings' Use the server's

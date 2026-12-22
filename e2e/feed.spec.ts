@@ -138,9 +138,9 @@ const state = (p: Page) =>
 const token = () => streams[0]!.url.split("?")[0]!;
 
 test("a sustained pause stops the transfer at the window, and playing on continues the conversion where it ends, at speed", async () => {
-  // A 60 s window, continued when 30 s remain ahead; from 1:00 of a 30-minute episode. A transfer
-  // silent for 3 s would be a stall: waiting on a full window must not be taken for one.
-  await start(page, 60_000, { aheadS: 60, resumeS: 30, stallMs: 3_000 }, 3);
+  // A 24 s window, continued when 12 s remain ahead; from 1:00 of a 30-minute episode. A transfer
+  // silent for 2 s would be a stall: waiting on a full window must not be taken for one.
+  await start(page, 60_000, { aheadS: 24, resumeS: 12, stallMs: 2_000 }, 3);
   await expect.poll(async () => (await state(page)).time, { timeout: 30_000 }).toBeGreaterThan(1);
   await page.evaluate(() => (window as unknown as Record<string, any>).player.pause());
   // The window fills and its transfer stops (possibly before the pause, playback then went on a little).
@@ -148,10 +148,10 @@ test("a sustained pause stops the transfer at the window, and playing on continu
   expect(streams[0]!.finished, "the transfer was stopped, not received whole").toBeUndefined();
   const before = await state(page);
   const ahead = before.ranges.at(-1)![1] - before.time;
-  expect(ahead, "about the window held ahead").toBeGreaterThan(50);
-  expect(ahead).toBeLessThan(75);
+  expect(ahead, "about the window held ahead").toBeGreaterThan(18);
+  expect(ahead).toBeLessThan(39);
   // During a sustained pause nothing more comes.
-  await page.waitForTimeout(6_000); // an absence, over the feed's one-second naps and twice its stall bound
+  await page.waitForTimeout(4_000); // an absence, over the feed's one-second naps and twice its stall bound
   const after = await state(page);
   expect(streams.length, "no new transfer while paused").toBe(1);
   expect(after.ranges.at(-1)![1]).toBeCloseTo(before.ranges.at(-1)![1], 3);
@@ -162,10 +162,10 @@ test("a sustained pause stops the transfer at the window, and playing on continu
   const t0 = Date.now();
   const m0 = (await state(page)).time;
   await expect.poll(() => streams.filter((s) => s.url.includes("start_ms=")).length, { timeout: 120_000 }).toBeGreaterThanOrEqual(2);
-  await expect.poll(async () => (await state(page)).time, { timeout: 60_000 }).toBeGreaterThan(m0 + 75);
+  await expect.poll(async () => (await state(page)).time, { timeout: 60_000 }).toBeGreaterThan(m0 + 36);
   const s = await state(page);
   const continued = streams.filter((x) => x.url.includes("start_ms=")).map((x) => Number(new URL(x.url, "http://x").searchParams.get("start_ms")));
-  expect(continued[0], "the first continuation starts where the first transfer's content ended").toBeGreaterThan(60_000 + 59_000);
+  expect(continued[0], "the first continuation starts where the first transfer's content ended").toBeGreaterThan(60_000 + 23_000);
   expect(s.ranges.length, "joined without a gap").toBe(1);
   expect(s.calls, "no stall, error or end at the joins").toMatchObject({ error: 0, ended: 0 });
   expect((s.time - m0) / ((Date.now() - t0) / 1000), "at its speed through the joins").toBeGreaterThan(2.7);

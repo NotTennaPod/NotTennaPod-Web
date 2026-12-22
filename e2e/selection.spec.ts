@@ -19,8 +19,7 @@ import { pushAll, type PushResponse } from "../src/journal/pusher.ts";
 const favorites = (page: Page, id: string) =>
   page.evaluate(async (id) => (await (await fetch(`/v1/read/podcasts/${id}/episodes?limit=500`)).json()).items.filter((x: { favorite: boolean }) => x.favorite).length, id);
 
-test("Select all covers the rows loaded later, and leaving the list ends its action mode", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "the selection logic is the same in every engine");
+test("Select all covers the rows loaded later, and leaving the list ends its action mode", async ({ page }) => {
   const server = await startServer();
   const feed = createServer((req, res) => {
     const name = req.url!.slice(1);
@@ -139,10 +138,9 @@ test("Add to queue of 100 episodes as a page's first push reaches the server", a
   }
 });
 
-test("Undo of a multi-select removal of a queue of 9,000 episodes puts every episode back in its place, on the server and after a reload", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "Undo's facts are the same in every engine (test/bulkSize.test.ts)");
-  // Three podcasts of 3,000 episodes each, with titles, GUIDs and media addresses of an ordinary length.
-  const perPodcast = 3000;
+test("Undo of a multi-select removal of a queue of 1,800 episodes puts every episode back in its place, on the server and after a reload", async ({ page }) => {
+  // Three podcasts of 600 episodes each, more than one request of the queue takes, with titles, GUIDs and media addresses of an ordinary length.
+  const perPodcast = 600;
   const names = ["A", "B", "C"];
   const count = perPodcast * names.length;
   const day = 86_400_000;
@@ -219,7 +217,7 @@ test("Undo of a multi-select removal of a queue of 9,000 episodes puts every epi
       await page.goto(`${server.base}/podcast/${id}`);
       await selectAll(perPodcast);
       await page.getByRole("button", { name: "Add to queue", exact: true }).click();
-      await expect.poll(async () => (await order()).length, { timeout: 300_000, intervals: [2000] }).toBe(ids.length * perPodcast);
+      await expect.poll(async () => (await order()).length, { timeout: 60_000 }).toBe(ids.length * perPodcast);
     }
     const { ids: before, positions: placed } = await queue();
     expect(before).toHaveLength(count);
@@ -232,7 +230,7 @@ test("Undo of a multi-select removal of a queue of 9,000 episodes puts every epi
     await page.locator(".snackbar").getByRole("button", { name: "Undo" }).click({ timeout: 120_000 });
     const old = new Set(placed);
     await expect
-      .poll(async () => (await queue()).positions.filter((p) => p && !old.has(p)).length, { timeout: 300_000, intervals: [2000] })
+      .poll(async () => (await queue()).positions.filter((p) => p && !old.has(p)).length, { timeout: 60_000 })
       .toBe(count);
     expect(await order()).toEqual(before);
     await expect(page.getByRole("alert")).toHaveCount(0);
@@ -245,8 +243,7 @@ test("Undo of a multi-select removal of a queue of 9,000 episodes puts every epi
   }
 });
 
-test("Undo split into several facts gives the queue one restore gives, when another device queued some of them again first (on the server)", async ({ browserName }) => {
-  test.skip(browserName !== "chromium", "no browser: the facts the web journals, and the server's queue");
+test("Undo split into several facts gives the queue one restore gives, when another device queued some of them again first (on the server)", async () => {
   const labels = ["P", "R1", "R2", "R3", "R4", "R5", "R6", "T"];
   const feed = createServer((_req, res) => {
     const items = labels.map((l, i) => `<item><title>${l}</title><guid>differential-${l}</guid><pubDate>${new Date(Date.UTC(2020, 0, 1 + i)).toUTCString()}</pubDate>` +

@@ -494,37 +494,40 @@ for (const dir of ["ltr", "rtl"] as const) {
             }
             return out;
           }, what);
-        for (const width of [360, 1280]) {
-          await p.setViewportSize({ width, height: 800 });
-          await p.goto(server.base + "/settings");
-          const section = p.locator(".backup-restore");
-          await section.scrollIntoViewIfNeeded();
-          await expect(row(p, "Database export")).toBeVisible();
-          found.push(...(await inside(`${width} section`)));
-          await section.screenshot({ path: shot(`${width}-backup-restore`) });
-          // "Please wait…", held at the barrier by a push that does not answer.
-          const pushes: Route[] = [];
-          const refuse = (r: Route) => r.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: "invalid_request", message: "Refused here." }) });
-          let refusing = false;
-          await p.route("**/v1/push", (r) => (refusing ? refuse(r) : void pushes.push(r)));
-          const episode = (await list(p, "/v1/read/episodes")).find((e) => !e.favorite)!;
-          await favorite(p, episode.episode_id);
-          await toSettings(p);
-          await row(p, "Database export").click();
-          await expect(p.getByRole("dialog", { name: "Please wait…" })).toBeVisible();
-          found.push(...(await inside(`${width} please wait`)));
-          await p.screenshot({ path: shot(`${width}-export-please-wait`) });
-          // The Export error: the pushes are refused, the one the export asked for included.
-          refusing = true;
-          for (const r of pushes) await refuse(r).catch(() => {});
-          const error = p.getByRole("alertdialog", { name: "Export error" });
-          await expect(error).toBeVisible({ timeout: 60_000 });
-          found.push(...(await inside(`${width} error`)));
-          await p.screenshot({ path: shot(`${width}-export-error`) });
-          await error.getByRole("button", { name: "OK" }).click();
-          await p.unroute("**/v1/push");
-          await expect.poll(async () => (await list(p, "/v1/read/favorites")).map((e) => e.episode_id), { timeout: 90_000 }).toContain(episode.episode_id);
-        }
+        /** check looks at what is shown at both widths: the window is resized. */
+        const check = async (what: string, take: (path: string) => Promise<unknown>) => {
+          for (const width of [360, 1280]) {
+            await p.setViewportSize({ width, height: 800 });
+            found.push(...(await inside(`${width} ${what}`)));
+            await take(shot(`${width}-${what}`));
+          }
+        };
+        const wholePage = (path: string) => p.screenshot({ path });
+        await p.goto(server.base + "/settings");
+        const section = p.locator(".backup-restore");
+        await section.scrollIntoViewIfNeeded();
+        await expect(row(p, "Database export")).toBeVisible();
+        await check("backup-restore", (path) => section.screenshot({ path }));
+        // "Please wait…", held at the barrier by a push that does not answer.
+        const pushes: Route[] = [];
+        const refuse = (r: Route) => r.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: "invalid_request", message: "Refused here." }) });
+        let refusing = false;
+        await p.route("**/v1/push", (r) => (refusing ? refuse(r) : void pushes.push(r)));
+        const episode = (await list(p, "/v1/read/episodes")).find((e) => !e.favorite)!;
+        await favorite(p, episode.episode_id);
+        await toSettings(p);
+        await row(p, "Database export").click();
+        await expect(p.getByRole("dialog", { name: "Please wait…" })).toBeVisible();
+        await check("export-please-wait", wholePage);
+        // The Export error: the pushes are refused, the one the export asked for included.
+        refusing = true;
+        for (const r of pushes) await refuse(r).catch(() => {});
+        const error = p.getByRole("alertdialog", { name: "Export error" });
+        await expect(error).toBeVisible({ timeout: 60_000 });
+        await check("export-error", wholePage);
+        await error.getByRole("button", { name: "OK" }).click();
+        await p.unroute("**/v1/push");
+        await expect.poll(async () => (await list(p, "/v1/read/favorites")).map((e) => e.episode_id), { timeout: 90_000 }).toContain(episode.episode_id);
         expect(found).toEqual([]);
       } finally {
         await c.close();

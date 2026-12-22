@@ -15,15 +15,8 @@
     "test": "node --test --experimental-strip-types \"test/**/*.test.ts\"",
     "install-into-server": "node scripts/install-into-server.mjs",
     "check": "npm run typecheck && npm test && npm run build",
-    "journeys": "playwright test -c playwright.journeys.config.ts",
-    "layout": "playwright test -c playwright.layout.config.ts",
-    "player": "playwright test -c playwright.player.config.ts",
-    "acceptance": "playwright test -c playwright.acceptance.config.ts",
-    "shownotes": "playwright test",
-    "changed": "node scripts/full.mjs changed",
-    "release": "node scripts/full.mjs release",
-    "full": "node scripts/full.mjs",
-    "actor": "node e2e/acceptance/actor.ts"
+    "changed": "node scripts/check.ts changed",
+    "release": "node scripts/check.ts release"
   },
   "dependencies": {
     "dompurify": "3.4.16",

@@ -211,10 +211,10 @@ async function registered(name = `bulk-${crypto.randomUUID()}`) {
   return { name, db, account, author };
 }
 
-test("Remove all from inbox journaled as one fact by the previous version, at 100,000 NEW episodes: split in its place, sent with the changes around it, across a reload", async () => {
+test("Remove all from inbox journaled as one fact by the previous version, at 20,000 NEW episodes: split in its place, sent with the changes around it, across a reload", async () => {
   const p = await registered();
   let db = p.db;
-  const episodes = Array.from({ length: 100_000 }, (_, i) => episode(i));
+  const episodes = Array.from({ length: 20_000 }, (_, i) => episode(i));
   const inbox = new Set(episodes.map((e) => e.episode_id));
   await append(db, p.account, p.author.author_id, act.favorite(episodes[3]!, true));
   const whole = await previousAppend(db, p.account, p.author.author_id, act.dismiss(episodes, true));

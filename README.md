@@ -29,41 +29,38 @@ The generated files are committed, so the NotTennaPod-iOS and NotTennaPod-Androi
 
 ## Testing
 
-The suites:
+Two commands, and nothing larger. Each has a hard limit, measured from start to end ([AGENTS](AGENTS.md)):
 
-- `npm run check`: type check, unit tests (`node --test`) and build. The unit tests include a power user's library: a list action over 100,000 episodes is journaled together and sent as facts the server accepts, and a displayed list re-read at a newer head costs one request of at most 200 rows, however far it was scrolled. They also check the server checkout's shared contract vectors (canonical JSON, content hashes, cursors): without `NTP_SERVER` and without `../NotTennaPod-Server` those tests are skipped and say so; with `NTP_SERVER` set, missing vectors fail.
-- `npm run journeys`, `npm run player`, `npm run layout`: Playwright suites in Chromium, Firefox and WebKit against a real server, which they build from the server checkout (`NTP_SERVER`, default `../NotTennaPod-Server`). They also read the server checkout's fixtures and contract vectors. Install the Playwright browsers once with `npx playwright install` before running them. Each config has an overall time limit. Individual waits keep their own deadlines.
-  - The journeys (`playwright.journeys.config.ts`: `journeys`, `selection`, `recovery`, `recovery-key`, `import`, `replace`, `refresh`, `heads`, `sessions`, `export`, `protocol2`): setup, sign-in, an Android backup import and the everyday actions, each checked on the server; multi select; recovery after a server restore (also beside three phones recovering at once, without a reload; of a change the restored server can only take as a late one once the history before it was compacted; and a browser removed after the backup staying out); a session renewal whose answer arrives after logging out and in again, catching up after an open event stream falls silent; Save recovery key; the library import with its progress, reloads and interruptions; Replace library with its confirmation, and a browser signed out by a Replace elsewhere; Refresh with its progress; lists that update in place on a podcast of 5,000 episodes; Settings' Backup & restore, whose Database export opens as AntennaPod's database with what the server's views show, with its OPML export, two tabs at once, its Export error and its layout; and protocol 2 (skipped by a server that offers only protocol 1): the browser's declared version and stamp, Use the server's library, a change merged by itself after 40 days without the server (the server's clock moved with `--dev-clock-offset`, so its daily job runs the account's first compaction), a change made in the browser while a phone was away merged with the phone's, the later change winning, and both browsers kept signed in when the server's database is put back to an older copy.
-  - The player (`playwright.player.config.ts`: `player`, `player-races`, `player-start`, `player-chapters`, `player-close`, `player-close-visible`, `feed`): playback checked on the server through the read API, its races, starting an episode from a slow publisher, closing the playing tab (hidden first, or shown), the MediaSource feed of converted streams, and chapters from a Podcast Index chapters file with the position bar's chapter marks, hover previews and ten-second arrow jumps.
-  - The layout (`playwright.layout.config.ts`): every screen at 360, 800 and 1280 px, left-to-right and right-to-left, with Replace library's confirmation, and keyboard-only use. Screenshots go to `.work/layout-shots` for checking by eye.
-- `npm run shownotes`: show notes in the three browsers, every fixture rendered under the server's Content Security Policy by a small Node server; it needs no server checkout.
-- `npm run acceptance`: the web actor's own test, in Chromium, against a real server.
-- The wording check: `node scripts/strings.mjs --check` fails when `src/generated/strings.ts` is not what `npm run strings` makes from the iOS sources, or when either iOS file is missing (`NTP_IOS_STRINGS` and `NTP_IOS_PLURALS`, by default the sibling checkout's).
-- The suites that run a server (the journeys, player and layout suites and the web actor's test) build it with Go 1.26 or later (`go` on `PATH`), unless `NTP_SERVER_BINARY` gives a built server. The player suite and the web actor's test make their HTTPS publisher's certificate with `openssl`, whose `req` must take `-addext` (OpenSSL 1.1.1 or later). The player suite also needs ffmpeg and ffprobe on `PATH`: ffmpeg makes its ALAC, Vorbis and Opus episodes, and the server converts with both (ffmpeg 6 or later, with the `aac` and `libopus` encoders). NotTennaPod-Server's README (Development, and Browser media) says more about both.
-- Playwright runs independent specs and browsers in parallel. Each server has its own loopback port and data folder. The server checkout's `scripts/test-tmp.sh` holds a shared RAM-backed temporary folder until the last run finishes, when available. Without it, the suites use the usual temporary folder.
-- Setting `NTP_SERVER_BINARY` uses that executable without rebuilding it. Development runs serve this checkout’s `dist/`. The release command uses the app embedded in the binary and checks that its index names this build’s hashed script and stylesheet.
-- Test data: `test/vectors/queue_*.json` and `test/vectors/absence.json` are unchanged copies of NotTennaPod-Server's `contract/vectors/queue_*.json` and `contract/vectors/absence.json`, so the queue and absence tests run without a server checkout; with one, `npm run check` checks that they are its vectors, byte for byte and all of them (as the shared vectors above: skipped without one, failing with `NTP_SERVER` set and its vectors missing); the shownotes and media fixtures in `test/fixtures/` are written for these tests.
+| When | Command | Runs | Limit |
+| --- | --- | --- | --- |
+| A change | `npm run changed` | Types, unit tests, and the browser specs the change reaches, in Chromium | 5 minutes |
+| A release | `NTP_SERVER_BINARY=<candidate> npm run release` | Everything: also the wording check, every spec in Chromium, and the specs about what differs between browsers in Firefox and WebKit too | 8 minutes with `JOBS=3` |
 
-### Which tests run
+[scripts/check.ts](scripts/check.ts) holds the limits and runs both. A run past its limit is stopped and fails. Every run names its ten slowest tests: when one grows, make it faster, merge it or delete it. `JOBS` sets the browser workers (by default Playwright's own choice).
 
-Run these commands at the web checkout’s root. [The selection map](scripts/selection.ts) matches web and server paths to Playwright specs. A change combines those specs once. A release runs the whole config of each affected spec. Unclassified code takes every config.
+- A change is the working tree against HEAD, new files included. `NTP_SINCE=<web-ref>` includes the commits since a base, and `NTP_SERVER_SINCE=<server-ref>` what changed in the server checkout. [scripts/selection.ts](scripts/selection.ts) maps web and server paths to specs; a file it does not know runs every spec.
+- A release tests the app embedded in the candidate server (`npm run install-into-server`, then the server's build), and checks that it is this build. Compare changed screens by eye in `.work/layout-shots`.
+- `npm run check` is the types, the unit tests and the build alone, in seconds. `npx playwright test e2e/<name>.spec.ts --project=<browser>` runs one spec.
 
-| When | Command | What runs |
-| --- | --- | --- |
-| Change | `npm run changed` | `npm run check` plus the affected specs in Chromium. Includes staged, unstaged and new files since HEAD. Set `NTP_SINCE=<web-ref>` to include commits since that ref. Changes to the English strings or their generator also check the wording. |
-| Merge | No separate run | After a conflict or overlapping changes, run the affected selection on the merged tree. Include consumers of changed APIs, vectors, wording or pins. |
-| Release | `NTP_SINCE=<shipped-web-ref> NTP_SERVER_SINCE=<shipped-server-ref> NTP_SERVER_BINARY=<binary> npm run release` | Compare commits through HEAD. Check wording, types, unit tests and build. Always run the signed-in journeys and protocol 2 in Chromium against the embedded app. Run changed configs in Chromium, Firefox and WebKit, including that smoke just once. The actor uses Chromium only. |
-| On request | `npm run full` | Wording, check and all configs in every supported browser. The old `NTP_FULL=1` switch adds no cases. |
+After a failure, fix the cause, run the printed command for that spec and browser (with the same server binary), then the change check. Passing alone does not explain a failure beside other work.
 
-Use the matching server checkout (`NTP_SERVER`) for fixtures and vectors. For releases, always set `NTP_SERVER_SINCE` to the shipped server ref or explicitly set `NTP_SERVER_SINCE=unchanged` if the server is unchanged. For a change, set it when the server changed. The same selection works for changes and releases. For example, a media API change selects player, a sync change selects journeys, player and the actor, and a read API change adds layout. For releases use the candidate checkout and its matching iOS wording. Compare affected layout screenshots by eye.
+### What the tests need
 
-After a failure, fix the cause and run the printed command for that spec and browser. Keep the same server, binary and any seed. For example, `NTP_EMBEDDED=1 npm run journeys -- e2e/export.spec.ts --project=webkit` repeats a release failure with the candidate binary still set. The whole file includes any serial cases skipped after the failure. Also run the change check for the fix. A pass in isolation alone does not explain the failure. Other passing specs stand.
+- The server checkout (`NTP_SERVER`, default `../NotTennaPod-Server`) for its fixtures and contract vectors. The browser tests build its server with Go 1.26 or later, unless `NTP_SERVER_BINARY` gives one. Without a checkout the vector tests are skipped and say so; with `NTP_SERVER` set, missing vectors fail.
+- The browsers, once: `npx playwright install`.
+- `openssl` (1.1.1 or later) for the HTTPS publisher's certificate, and ffmpeg and ffprobe 6 or later, with the `aac` and `libopus` encoders.
+- The wording check compares `src/generated/strings.ts` with the iOS sources (`NTP_IOS_STRINGS` and `NTP_IOS_PLURALS`, by default the sibling checkout's); it runs at a release and when the wording changes.
 
-For shared vectors, copy the server’s changed files, run `npm run check` with `NTP_SERVER` set, and run the server and iOS vector checks listed in NotTennaPod-Server’s `docs/TESTING.md`. Regenerate wording and icons when their sources change. A web pin change also needs the consuming iOS candidate (`TestSupport/Server/web-version.txt`) or server image (`WEB_COMMIT`) checked.
+Each spec starts its own server, publisher and profiles, so specs run beside each other. Stores go on the shared RAM volume of the server checkout's `scripts/test-tmp.sh` when there is one.
 
-## The web actor
+### What is tested where
 
-`e2e/acceptance/actor.ts` drives the web client for the integration acceptance (NotTennaPod-Server's `docs/PROTOCOL.md` §16): it speaks JSON lines on stdin and stdout, and works the real app in Chromium, one browser profile per installation. Its interface is [docs/ACTOR-PROTOCOL.md](docs/ACTOR-PROTOCOL.md). `npm run acceptance` runs its own test against a real server.
+- **Unit tests** (`test/`, on Node with a fake IndexedDB, media element and server): the journal, the pusher, recovery and protocol 2, the player's rules and its races, list windows, imports, exports and the queue. Most rules are proved here, on a manual clock.
+- **Browser tests** (`e2e/`): what needs a real browser, server or file.
+  - In all three browsers: `player`, `player-close`, `player-races`, `player-start` and `feed` (playback, checked on the server, and closing the playing tab), `journeys` (setup, sign-in, an import, the everyday actions and a reload), `keyboard` (Tab, the arrows, Enter, Escape and focus) and `shownotes` (a hostile publisher's HTML under the server's Content Security Policy).
+  - In Chromium: `recovery`, `recovery-key`, `protocol2`, `sessions` and `replace` (nothing lost across a restore, an absence, a renewal and a replaced library), `import` and `export` (Android's database and OPML), `heads`, `selection`, `refresh`, `settings`, `player-chapters` and `layout` (every screen at 360, 800 and 1280 px, left-to-right and right-to-left).
+
+Test data: `test/vectors/` holds unchanged copies of the server's `queue_*.json` and `absence.json`, checked against the checkout byte for byte; the show notes and media fixtures are written for these tests. When the server's vectors change, copy them, run `npm run check`, and run the server and iOS checks its `docs/TESTING.md` lists. A web change that ships also moves the server's `WEB_COMMIT` and iOS's `TestSupport/Server/web-version.txt`.
 
 ## Layout
 
@@ -75,7 +72,7 @@ For shared vectors, copy the server’s changed files, run `npm run check` with 
 - `src/queue`: queue keys and the keep-sorted order, as the server computes them.
 - `src/shownotes`: show notes, sanitized and cleaned as Android cleans them.
 - `src/generated`: the generated wording and icons.
-- `test`: unit tests (`node --test`); `e2e`: Playwright suites against a real server; `e2e/acceptance`: the web actor.
+- `test`: unit tests (`node --test`); `e2e`: Playwright suites against a real server.
 
 ## Licence
 

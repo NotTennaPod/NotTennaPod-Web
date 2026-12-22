@@ -206,68 +206,77 @@ function checkElement(e: Shown): void {
 // rendering them must add none.
 const parseReports = new Set(["style-src-attr", "style-src-elem", "base-uri"]);
 
-for (const c of loadCases()) {
-  test(`${c.file}: ${c.name}`, async ({ page: p, context }) => {
+const files = Map.groupBy(loadCases(), (c) => c.file);
+for (const [file, cases] of files) {
+  test(file, async ({ page: p, context, browserName }) => {
+    test.skip(browserName !== "chromium", "every fixture at once, below");
     const rec = await open(p, context);
-    const head = await p.evaluate(() => document.head.innerHTML);
-    const args = [c.input, c.durationMs ?? null] as const;
-    await p.evaluate(([html, d]) => void window.__test.sanitize(html, d ?? undefined), args);
-    await settle(p);
-    const parsing = (await p.evaluate(() => window.__test.violations.splice(0))).sort();
-    for (const v of parsing) expect(parseReports.has(v.split(" ")[0]!), `parsing reported ${v}`).toBe(true);
-
-    await p.evaluate(([html, d]) => window.__test.show(html, d ?? undefined), args);
-    await settle(p);
-    const shown = await p.evaluate((d) => {
-      const box = document.querySelector("#root > .shownotes")!;
-      const html = box.innerHTML;
-      const copy = document.createElement("div");
-      copy.innerHTML = html;
-      return {
-        html,
-        dir: box.getAttribute("dir"),
-        elements: Array.from(box.querySelectorAll("*")).map((e) => ({
-          tag: e.localName,
-          ns: e.namespaceURI,
-          attrs: Array.from(e.attributes).map((a) => [a.name, a.value, a.namespaceURI] as [string, string, string | null]),
-        })),
-        reparsed: copy.innerHTML,
-        again: window.__test.sanitize(html, d ?? undefined),
-        head: document.head.innerHTML,
-        outside: Array.from(document.body.children).map((e) => e.localName + (e.id ? `#${e.id}` : "")),
-      };
-    }, c.durationMs ?? null);
-    await settle(p);
-    // The render parses the notes again; the output, sanitized again above, holds nothing to report.
-    const reports = (await p.evaluate(() => window.__test.violations.splice(0))).sort();
-    expect(reports, "rendering reached the CSP").toEqual(parsing);
-
-    if (c.expect !== undefined) expect(shown.html).toBe(c.expect);
-    expect(shown.dir).toBe("auto");
-    for (const e of shown.elements) checkElement(e);
-    expect(shown.head).toBe(head);
-    expect(shown.outside).toEqual(["div#root", "script"]);
-    if (!c.depthCapped) {
-      expect(shown.reparsed, "the output parses back to itself").toBe(shown.html);
-      expect(shown.again, "sanitizing the output again changes nothing").toBe(shown.html);
-
-      // Click every timecode: each seeks, nothing navigates or loads.
-      const buttons = p.locator(".shownotes button[data-timecode]");
-      const found: Timecode[] = await buttons.evaluateAll((bs) =>
-        bs.map((b) => ({ ms: Number(b.getAttribute("data-timecode")), text: b.textContent ?? "" })),
-      );
-      if (c.timecodes) expect(found).toEqual(c.timecodes);
-      const before = rec.requests.length;
-      for (const b of await buttons.all()) await b.click();
-      expect(await p.evaluate(() => window.__test.seeks)).toEqual(found.map((f) => f.ms));
-      expect(rec.requests.length).toBe(before);
-      expect(p.url()).toBe(`${appOrigin}/`);
-      await settle(p);
-      expect(await p.evaluate(() => window.__test.violations), "clicking reached the CSP").toEqual([]);
-    }
-
-    await checkWalls(p, rec);
+    for (const c of cases) await test.step(c.name, () => check(p, rec, c));
   });
+}
+
+/** check shows one fixture's notes and looks at everything they could have done. */
+async function check(p: Page, rec: Recorder, c: ReturnType<typeof loadCases>[number]): Promise<void> {
+  rec.requests.length = rec.dialogs.length = 0;
+  await p.evaluate(() => void (window.__test.seeks.length = 0));
+  const head = await p.evaluate(() => document.head.innerHTML);
+  const args = [c.input, c.durationMs ?? null] as const;
+  await p.evaluate(([html, d]) => void window.__test.sanitize(html, d ?? undefined), args);
+  await settle(p);
+  const parsing = (await p.evaluate(() => window.__test.violations.splice(0))).sort();
+  for (const v of parsing) expect(parseReports.has(v.split(" ")[0]!), `parsing reported ${v}`).toBe(true);
+
+  await p.evaluate(([html, d]) => window.__test.show(html, d ?? undefined), args);
+  await settle(p);
+  const shown = await p.evaluate((d) => {
+    const box = document.querySelector("#root > .shownotes")!;
+    const html = box.innerHTML;
+    const copy = document.createElement("div");
+    copy.innerHTML = html;
+    return {
+      html,
+      dir: box.getAttribute("dir"),
+      elements: Array.from(box.querySelectorAll("*")).map((e) => ({
+        tag: e.localName,
+        ns: e.namespaceURI,
+        attrs: Array.from(e.attributes).map((a) => [a.name, a.value, a.namespaceURI] as [string, string, string | null]),
+      })),
+      reparsed: copy.innerHTML,
+      again: window.__test.sanitize(html, d ?? undefined),
+      head: document.head.innerHTML,
+      outside: Array.from(document.body.children).map((e) => e.localName + (e.id ? `#${e.id}` : "")),
+    };
+  }, c.durationMs ?? null);
+  await settle(p);
+  // The render parses the notes again; the output, sanitized again above, holds nothing to report.
+  const reports = (await p.evaluate(() => window.__test.violations.splice(0))).sort();
+  expect(reports, "rendering reached the CSP").toEqual(parsing);
+
+  if (c.expect !== undefined) expect(shown.html).toBe(c.expect);
+  expect(shown.dir).toBe("auto");
+  for (const e of shown.elements) checkElement(e);
+  expect(shown.head).toBe(head);
+  expect(shown.outside).toEqual(["div#root", "script"]);
+  if (!c.depthCapped) {
+    expect(shown.reparsed, "the output parses back to itself").toBe(shown.html);
+    expect(shown.again, "sanitizing the output again changes nothing").toBe(shown.html);
+
+    // Click every timecode: each seeks, nothing navigates or loads.
+    const buttons = p.locator(".shownotes button[data-timecode]");
+    const found: Timecode[] = await buttons.evaluateAll((bs) =>
+      bs.map((b) => ({ ms: Number(b.getAttribute("data-timecode")), text: b.textContent ?? "" })),
+    );
+    if (c.timecodes) expect(found).toEqual(c.timecodes);
+    const before = rec.requests.length;
+    for (const b of await buttons.all()) await b.click();
+    expect(await p.evaluate(() => window.__test.seeks)).toEqual(found.map((f) => f.ms));
+    expect(rec.requests.length).toBe(before);
+    expect(p.url()).toBe(`${appOrigin}/`);
+    await settle(p);
+    expect(await p.evaluate(() => window.__test.violations), "clicking reached the CSP").toEqual([]);
+  }
+
+  await checkWalls(p, rec);
 }
 
 async function checkWalls(p: Page, rec: Recorder): Promise<void> {
@@ -285,6 +294,35 @@ async function checkWalls(p: Page, rec: Recorder): Promise<void> {
     expect(await r.headerValue("referer"), `${r.url()} is sent without a referrer`).toBeNull();
   }
 }
+
+// Each browser parses hostile HTML its own way: all the fixtures one after another, then one look at the walls.
+test("every fixture, one after another: only what is allowed is shown, and nothing runs, asks the app or submits", async ({ page: p, context }) => {
+  const rec = await open(p, context);
+  const cases = loadCases();
+  const shown = await p.evaluate(async (cases) => {
+    const out: { html: string; elements: { tag: string; ns: string | null; attrs: [string, string, string | null][] }[] }[] = [];
+    for (const [html, durationMs] of cases) {
+      window.__test.show(html, durationMs ?? undefined);
+      await new Promise((r) => setTimeout(r));
+      const box = document.querySelector("#root > .shownotes")!;
+      out.push({
+        html: box.innerHTML,
+        elements: Array.from(box.querySelectorAll("*")).map((e) => ({
+          tag: e.localName,
+          ns: e.namespaceURI,
+          attrs: Array.from(e.attributes).map((a) => [a.name, a.value, a.namespaceURI] as [string, string, string | null]),
+        })),
+      });
+    }
+    return out;
+  }, cases.map((c) => [c.input, c.durationMs ?? null] as const));
+  await settle(p);
+  for (const [i, c] of cases.entries()) {
+    if (c.expect !== undefined) expect(shown[i]!.html, `${c.file}: ${c.name}`).toBe(c.expect);
+    for (const e of shown[i]!.elements) checkElement(e);
+  }
+  await checkWalls(p, rec);
+});
 
 test("timecodes seek from the keyboard", async ({ page: p, context }) => {
   await open(p, context);

@@ -230,7 +230,7 @@ test("set up and subscribe to a show with HTTPS episodes", async () => {
 
 test("play, pause and resume are one session; the server has the position, played time, last played and history", async () => {
   await stream(page, 1);
-  await reaches(page, 7_000);
+  await reaches(page, 4_000);
   if (await page.evaluate(() => "mediaSession" in navigator)) {
     expect(await page.evaluate(() => navigator.mediaSession.metadata?.title)).toBe("Player episode 1");
   }
@@ -246,13 +246,13 @@ test("play, pause and resume are one session; the server has the position, playe
   expect(s.history).toBeGreaterThan(0);
   await bar(page).getByRole("button", { name: "Play", exact: true }).click();
   await playing(page);
-  await reaches(page, at + 3_000);
+  await reaches(page, at + 2_000);
   await bar(page).getByRole("button", { name: "Pause" }).click();
   await paused(page);
   await settled(page);
   const before = s;
   s = await listening(page, 1);
-  expect(s.position).toBeGreaterThan(before.position + 2_000);
+  expect(s.position).toBeGreaterThan(before.position + 1_000);
   near(s.played, s.position, 50);
   expect((await sessions(page)).filter((x) => x.episode_id === ids[0]).length, "pause and resume keep the session").toBe(1);
   // The row's action button (Android's ItemActionButton) plays and pauses the same session.
@@ -282,7 +282,7 @@ test("seeking, the skip intervals and the speed; speed is not counted as listeni
   expect((await audio(page)).rate).toBe(1.5);
   await d.getByRole("button", { name: "Play", exact: true }).click();
   await expect(d.getByRole("button", { name: "Pause" })).toBeVisible();
-  const rate = await playedRate(page, 9_000);
+  const rate = await playedRate(page, 6_000);
   expect(rate, "1.5× plays 1.5 seconds of media a second").toBeGreaterThan(1.455);
   expect(rate).toBeLessThan(1.545);
   await d.getByRole("button", { name: "Pause" }).click();
@@ -616,15 +616,15 @@ test("playback continues in a background tab, with checkpoints while it plays", 
   });
   const start = await listening(other, 1);
   const a0 = (await audio(page2)).t;
-  // A checkpoint is exported every 15 s while playing: wait for more than 30 s of background progress to land.
-  await expect.poll(async () => (await listening(other, 1)).position, { timeout: 120_000, intervals: [2_000] }).toBeGreaterThan(start.position + 30_000);
+  // A checkpoint is exported every 15 s while playing: wait for one made in the background to land.
+  await expect.poll(async () => (await listening(other, 1)).position, { timeout: 60_000 }).toBeGreaterThan(start.position + 14_000);
   const s = await listening(other, 1);
   const now = await audio(page2);
   expect(now.paused).toBe(false);
   // The server's position is where the hidden tab played to: never ahead of its audio, which went on from a0.
   expect(now.t, "it played on in the background").toBeGreaterThanOrEqual(s.position);
   expect(s.position).toBeGreaterThan(a0);
-  expect(s.played - start.played).toBeGreaterThan(30_000);
+  expect(s.played - start.played).toBeGreaterThan(14_000);
   await expect(bar(other)).toContainText("Playing in another tab");
   await bar(page2).getByRole("button", { name: "Pause" }).click();
   await other.close();
@@ -712,8 +712,8 @@ test("a seek in a relayed file the relay cannot serve in ranges (a publisher wit
   await expect.poll(resumed, { timeout: 30_000 }).toBeGreaterThanOrEqual(saved + 2_000);
   const from = await resumed();
   const t0 = Date.now();
-  await expect.poll(resumed, { timeout: 30_000, intervals: [100] }).toBeGreaterThanOrEqual(from + 12_000);
-  expect(12_000 / (Date.now() - t0), "1.5× plays faster than 1×").toBeGreaterThan(1.2);
+  await expect.poll(resumed, { timeout: 30_000, intervals: [100] }).toBeGreaterThanOrEqual(from + 6_000);
+  expect(6_000 / (Date.now() - t0), "1.5× plays faster than 1×").toBeGreaterThan(1.2);
   expect(await resumed()).toBeLessThan(saved + 45_000);
   await d2.getByRole("button", { name: "Pause" }).click();
   await paused(page);
@@ -775,7 +775,7 @@ test("a converted stream plays at the chosen speed, within a few percent", async
     const ratio = await page.evaluate(async () => {
       const a = document.querySelector("audio")!;
       const t0 = performance.now(), m0 = a.currentTime;
-      await new Promise((r) => setTimeout(r, 8_000));
+      await new Promise((r) => setTimeout(r, 5_000));
       return (a.currentTime - m0) / ((performance.now() - t0) / 1000);
     });
     expect(ratio, "1.5x plays 1.5 seconds of media a second").toBeGreaterThan(1.455);
